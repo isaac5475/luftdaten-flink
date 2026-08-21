@@ -97,6 +97,7 @@ def plot(timestamps, latencies, sorted_latencies, p50, p90, output_path: str = N
             x.insert(i, float("nan"))
             y.insert(i, float("nan"))
     ax.plot(x, y, linewidth=0.8, alpha=0.8, label="latency")
+    ax.set_yscale("log")
 
     if with_percentile:
         # Add horizontal lines for p50 and p90
@@ -112,7 +113,9 @@ def plot(timestamps, latencies, sorted_latencies, p50, p90, output_path: str = N
             return 100.0 * cnt / len(sorted_latencies)
 
         ax2 = ax.twinx()
-        # Use the same tick positions as left axis but show percentiles on the right
+        # Keep the right axis log-scaled too, so its tick positions line up
+        # with the left axis's ticks instead of drifting once ax is log-scaled.
+        ax2.set_yscale("log")
         yticks = ax.get_yticks()
         yticks_pct = [value_to_percentile(y) for y in yticks]
         ax2.set_ylim(ax.get_ylim())
@@ -121,10 +124,10 @@ def plot(timestamps, latencies, sorted_latencies, p50, p90, output_path: str = N
         ax2.set_ylabel("Percentile")
 
     ax.set_xlabel("Time since first tuple (s)")
-    ax.set_ylabel("Latency (ms)")
+    ax.set_ylabel("Latency (ms, log scale)")
     ax.set_title("End-to-end latency over time")
     ax.legend()
-    ax.grid(True, alpha=0.3)
+    ax.grid(True, alpha=0.3, which="both")
 
     if fat:
         # Add a text box with the summary stats (same as printed to console)

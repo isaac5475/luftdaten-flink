@@ -494,7 +494,8 @@ def main():
     x = secs(lat["ts"])
     ax.plot(x, lat["p50"], color=SERIES[0], linewidth=1.8, label=f"p50 ({args.bucket_seconds}s buckets)")
     ax.plot(x, lat["p95"], color=SERIES[1], linewidth=1.6, linestyle="--", label=f"p95 ({args.bucket_seconds}s buckets)")
-    style_axis(ax, "latency (ms)", "End-to-end latency — gaps are real: no records arrived there")
+    ax.set_yscale("log")
+    style_axis(ax, "latency (ms, log scale)", "End-to-end latency — gaps are real: no records arrived there")
     ax.legend(fontsize=8, loc="upper right", frameon=False, labelcolor=INK_MUTED)
 
     axes[-1].set_xlabel("time since start of run (s)", color=INK_MUTED, fontsize=9)
