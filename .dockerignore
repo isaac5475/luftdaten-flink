@@ -1,0 +1,15 @@
+# The Dockerfile needs exactly one file: target/luftdaten-flink-0.1.jar (21 MB).
+#
+# Without this list the build context is the whole repository -- 22 GB, of
+# which data/ alone is 20 GB -- and the legacy builder tars and ships all of it
+# to the daemon on every build. That is why `docker build -t luftdaten-flink:local .`
+# (run.sh:299) appeared to hang, twice killing a benchmark suite before it
+# reached its first query, and it writes that context into /var/lib/docker on a
+# root filesystem already at 92%.
+#
+# Excluding everything and re-including the one needed file keeps this correct
+# if new large directories appear later. Only run.sh:299 builds from the
+# repository root; the rtracker and datagen images use their own contexts under
+# infra/, so they are unaffected.
+*
+!target/luftdaten-flink-0.1.jar
