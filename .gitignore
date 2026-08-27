@@ -20,3 +20,4 @@ benchmark_results/
 benchmark_results*
 plots/
 .claude/
+__pycache__/
