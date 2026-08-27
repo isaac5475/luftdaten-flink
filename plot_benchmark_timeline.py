@@ -197,6 +197,24 @@ def truncate(name, width=44):
 # ------------------------------------------------------------------ CSV loaders
 
 
+def read_harness_csv(path):
+    """Read a harness-written CSV, surviving rows with the wrong field count.
+
+    The pollers append rows from several shell loops, and a REST call that
+    fails mid-run can emit a row with an extra field: the archived
+    auto_on_..._16312 Q1 run has one such row in throughput_*.csv (8 fields
+    under a 7-field header, all of them NA). pandas raises on it and the entire
+    figure is lost for the sake of one unusable row, so bad rows are dropped
+    and reported by count rather than swallowed silently.
+    """
+    df = pd.read_csv(path, dtype=str, on_bad_lines="skip", engine="python")
+    expected = sum(1 for _ in open_maybe_gzip(path)) - 1
+    if expected > len(df):
+        print(f"  warning: {os.path.basename(path)} — skipped "
+              f"{expected - len(df)} malformed row(s)", file=sys.stderr)
+    return df
+
+
 def load_input_curve(timeline_path, window_s=10):
     """(rate_df, lag_df) from the timeline CSV's kafka_lag rows.
 
@@ -252,7 +270,7 @@ def load_input_curve(timeline_path, window_s=10):
 def load_parallelism(path):
     if not path or not os.path.exists(path):
         return pd.DataFrame()
-    df = pd.read_csv(path, dtype=str)
+    df = read_harness_csv(path)
     df = df[df["vertex_id"] != "NA"].copy()
     if df.empty:
         return df
@@ -264,7 +282,7 @@ def load_parallelism(path):
 def load_resources(path, pod_prefixes):
     if not path or not os.path.exists(path):
         return pd.DataFrame()
-    df = pd.read_csv(path, dtype=str)
+    df = read_harness_csv(path)
     df = df[df["pod"].astype(str).str.startswith(tuple(pod_prefixes))].copy()
     if df.empty:
         return df
@@ -280,7 +298,7 @@ def load_resources(path, pod_prefixes):
 def load_backpressure(path):
     if not path or not os.path.exists(path):
         return pd.DataFrame()
-    df = pd.read_csv(path, dtype=str)
+    df = read_harness_csv(path)
     df = df[df["vertex_id"] != "NA"].copy()
     if df.empty:
         return df
@@ -297,7 +315,7 @@ def load_pending(path):
     """pendingRecords per vertex from throughput_*.csv (newer runs only)."""
     if not path or not os.path.exists(path):
         return pd.DataFrame()
-    df = pd.read_csv(path, dtype=str)
+    df = read_harness_csv(path)
     if "pending_records" not in df.columns:
         return pd.DataFrame()
     df = df[(df["vertex_id"] != "NA") & (df["pending_records"] != "NA")].copy()
@@ -311,7 +329,7 @@ def load_pending(path):
 def load_restart_events(path):
     if not path or not os.path.exists(path):
         return []
-    df = pd.read_csv(path, dtype=str)
+    df = read_harness_csv(path)
     if "detail" not in df.columns:
         return []
     mask = df["detail"].astype(str).str.contains("to RUNNING", na=False)
