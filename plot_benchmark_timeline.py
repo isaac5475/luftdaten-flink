@@ -19,11 +19,22 @@ Panels, top to bottom:
                        explains the latency curve: a vertex at 100% busy is
                        compute-bound, a vertex at high backpressure is waiting
                        on something downstream.
-  5. CPU             - millicores for the Flink pods, against the TaskManager
+  5. CPU             - millicores, ONE PANEL PER POD, against that pod's own
                        request.
-  6. memory          - Mi for the same pods (a separate panel, not a second
-                       y-axis on the CPU panel: two scales on one panel is the
-                       single most misread chart form there is).
+  6. memory          - Mi, likewise one panel per pod. A single summed line hid
+                       the two things that matter under the autoscaler: a
+                       TaskManager added by a scale-up is a step that reads
+                       exactly like the existing pods getting busier, and the
+                       JobManager (1 CPU / 1024Mi) is invisible next to a
+                       TaskManager (4 CPU / 4096Mi) on a shared scale. Pods are
+                       grouped by role and, within a role, ordered by name, so
+                       the JobManager pod churn across last-state restarts
+                       reads as a sequence of panels rather than one averaged
+                       line. --resource-split role collapses each role back to
+                       a single panel with one line per pod. Memory is still
+                       never a second y-axis on the CPU panel: two scales on
+                       one panel is the single most misread chart form there
+                       is.
   7. latency         - p50 and p95 per bucket. The line BREAKS across gaps in
                        the data instead of interpolating over them, because the
                        load generator is silent for ~40% of every period and a
@@ -44,6 +55,7 @@ import bisect
 import csv
 import glob
 import gzip
+import math
 import os
 import sys
 
@@ -93,6 +105,56 @@ def open_maybe_gzip(path):
     if path.endswith(".gz"):
         return gzip.open(path, "rt", errors="replace")
     return open(path, "r", errors="replace")
+
+
+# --------------------------------------------------------------------- pod role
+
+
+# Pod name -> role. The name is all `kubectl top` gives us, so the mapping is
+# textual, and it has to cope with names that are NOT stable across a run: the
+# operator runs the JobManager as a Deployment, so every last-state restart
+# (i.e. every autoscaler rescale) yields a fresh replicaset-hash pod name -- an
+# archived autoscaler-on Q5 run has four distinct JobManager pod names for what
+# is conceptually one JobManager. TaskManagers instead get stable ordinal names
+# (luftdaten-job-taskmanager-1-1, -1-2, ...), one per scale-up.
+def pod_role(name):
+    name = str(name)
+    if "taskmanager" in name:
+        return "TaskManager"
+    if name.startswith("luftdaten-job"):
+        return "JobManager"
+    if name.startswith("nebula-worker"):
+        return "Nebula worker"
+    if name.startswith("nebula-cli"):
+        return "Nebula coordinator"
+    return name
+
+
+# Panel order, stable whichever roles a given run contains.
+ROLE_ORDER = ["JobManager", "TaskManager", "Nebula coordinator", "Nebula worker"]
+
+# Per-pod requests from k8s/FlinkDeployment.yaml (jobManager/taskManager
+# .resource). Requests, not limits: no CPU limit is set, so a pod may sit above
+# its line legitimately.
+ROLE_CPU_REQUEST_M = {"JobManager": 1000.0, "TaskManager": 4000.0}
+ROLE_MEM_REQUEST_MI = {"JobManager": 1024.0, "TaskManager": 4096.0}
+
+
+def _role_rank(role):
+    return ROLE_ORDER.index(role) if role in ROLE_ORDER else len(ROLE_ORDER)
+
+
+def resource_groups(res, split):
+    """Panel keys for the CPU/memory sections, in a stable order.
+
+    split="pod"  -> one panel per pod, grouped by role
+    split="role" -> one panel per role, pods drawn as separate lines inside it
+    """
+    if res.empty:
+        return []
+    if split == "role":
+        return sorted(set(res["role"]), key=lambda r: (_role_rank(r), r))
+    return sorted(set(res["pod"]), key=lambda p: (_role_rank(pod_role(p)), p))
 
 
 # ------------------------------------------------------------------- unit parse
@@ -208,7 +270,10 @@ def load_resources(path, pod_prefixes):
     df["ts"] = pd.to_datetime(df["timestamp"], utc=True, format="ISO8601")
     df["cpu_m"] = df["cpu"].map(parse_cpu_millicores)
     df["mem_mi"] = df["memory"].map(parse_mem_mi)
-    return df.groupby("ts", as_index=False)[["cpu_m", "mem_mi"]].sum()
+    df["role"] = df["pod"].map(pod_role)
+    # Per-pod rows are kept rather than summed: the CPU and memory sections
+    # split by pod (or by role), so the identity of each sample matters.
+    return df[["ts", "pod", "role", "cpu_m", "mem_mi"]].sort_values("ts")
 
 
 def load_backpressure(path):
@@ -303,6 +368,39 @@ def idle_spans(rate_df, design_mean, t0, threshold=0.2):
     return spans
 
 
+def draw_resource_panel(ax, sub, group, split, value_col, unit, unit_suffix, requests,
+                        title_prefix, secs):
+    """One CPU-or-memory panel: every pod in `sub` as its own line."""
+    pods = sorted(sub["pod"].unique())
+    for i, pod in enumerate(pods):
+        g = sub[sub["pod"] == pod]
+        label = truncate(pod, 34) if split == "role" or len(pods) > 1 else "usage"
+        ax.plot(secs(g["ts"]), g[value_col], color=SERIES[i % len(SERIES)],
+                linewidth=1.6, label=label)
+
+    role = group if split == "role" else pod_role(group)
+    request = requests.get(role)
+    if request:
+        ax.axhline(request, color=INK_MUTED, linestyle="--", linewidth=1.1,
+                   label=f"request ({request:,.0f}{unit_suffix})")
+
+    # Own y-axis per panel, anchored at 0: the comparison that matters is
+    # against the request in absolute units, not an autoscaled zoom on noise.
+    # Headroom scales with the legend so it never sits on the request line.
+    peak = sub[value_col].max()
+    top = max([v for v in (peak, request) if v and v == v] or [1.0])
+    legend_rows = math.ceil((len(pods) + (1 if request else 0)) / 2)
+    ax.set_ylim(0, top * (1.15 + 0.13 * legend_rows))
+
+    if split == "role":
+        suffix = "" if len(pods) == 1 else f" — {len(pods)} pod instances over the run"
+        heading = f"{title_prefix} — {group}{suffix}"
+    else:
+        heading = f"{title_prefix} — {truncate(group, 44)} ({role})"
+    style_axis(ax, unit, heading)
+    ax.legend(fontsize=7, loc="upper right", frameon=False, ncol=2, labelcolor=INK_MUTED)
+
+
 def style_axis(ax, ylabel, title):
     ax.set_ylabel(ylabel, color=INK_MUTED, fontsize=9)
     ax.set_title(title, color=INK, fontsize=10, loc="left", pad=6)
@@ -333,6 +431,12 @@ def main():
         "--pod-prefix",
         default="luftdaten-job,nebula-worker,nebula-cli",
         help="comma-separated pod-name prefixes summed into the resource panels",
+    )
+    ap.add_argument(
+        "--resource-split",
+        choices=("pod", "role"),
+        default="pod",
+        help="one CPU/memory panel per pod (default) or per role, pods as lines within",
     )
     ap.add_argument("--title", default=None, help="figure title (default: directory name)")
     args = ap.parse_args()
@@ -389,10 +493,11 @@ def main():
         ("backlog", not (pending.empty and lag_df.empty)),
         ("parallelism", not par.empty),
         ("backpressure", not bp.empty),
-        ("cpu", not res.empty),
-        ("memory", not res.empty),
-        ("latency", True),
     ]
+    groups = resource_groups(res, args.resource_split)
+    panels += [(f"cpu:{g}", True) for g in groups]
+    panels += [(f"memory:{g}", True) for g in groups]
+    panels += [("latency", True)]
     active = [name for name, present in panels if present]
     fig, axes = plt.subplots(
         len(active), 1, figsize=(13, 2.5 * len(active)), sharex=True, facecolor="white"
@@ -468,25 +573,24 @@ def main():
         style_axis(ax, "% of wall time", "Busy (dashed) and backpressured (solid) time per vertex")
         ax.legend(fontsize=7, loc="upper right", frameon=False, ncol=2, labelcolor=INK_MUTED)
 
-    # 5 — CPU
-    if "cpu" in ax_by:
-        ax = ax_by["cpu"]
-        decorate(ax)
-        ax.plot(secs(res["ts"]), res["cpu_m"], color=SERIES[0], linewidth=1.8, label="Flink pods, summed")
-        ax.axhline(4000, color=INK_MUTED, linestyle="--", linewidth=1.1, label="TaskManager request (4000m)")
-        style_axis(ax, "millicores", "CPU — metrics-server refreshes ~every 50s, so this is a ~50s average")
-        ax.legend(fontsize=8, loc="upper right", frameon=False, labelcolor=INK_MUTED)
-
-    # 6 — memory (its own panel: a second y-axis on the CPU panel would be a
-    #     dual-scale chart, the most consistently misread form there is)
-    if "memory" in ax_by:
-        ax = ax_by["memory"]
-        decorate(ax)
-        ax.plot(secs(res["ts"]), res["mem_mi"], color=SERIES[2], linewidth=1.8, label="Flink pods, summed")
-        ax.axhline(4096 + 1024, color=INK_MUTED, linestyle="--", linewidth=1.1,
-                   label="JM+TM request (5120 Mi)")
-        style_axis(ax, "Mi", "Memory")
-        ax.legend(fontsize=8, loc="upper right", frameon=False, labelcolor=INK_MUTED)
+    # 5 and 6 — CPU then memory, one panel per pod (or per role). Memory keeps
+    #     its own panels rather than a second y-axis on the CPU ones: a
+    #     dual-scale chart is the most consistently misread form there is.
+    key_col = "role" if args.resource_split == "role" else "pod"
+    for section, value_col, unit, unit_suffix, requests, prefix in (
+        ("cpu", "cpu_m", "millicores", "m", ROLE_CPU_REQUEST_M,
+         "CPU (~50s average: metrics-server refreshes ~every 50s)"),
+        ("memory", "mem_mi", "Mi", " Mi", ROLE_MEM_REQUEST_MI, "Memory"),
+    ):
+        for group in groups:
+            ax = ax_by.get(f"{section}:{group}")
+            if ax is None:
+                continue
+            decorate(ax)
+            draw_resource_panel(
+                ax, res[res[key_col] == group], group, args.resource_split,
+                value_col, unit, unit_suffix, requests, prefix, secs,
+            )
 
     # 7 — latency
     ax = ax_by["latency"]
