@@ -21,7 +21,7 @@ spec:
 
   job:
     jarURI: local:///opt/flink/usrlib/luftdaten-flink-0.1.jar
-    entryClass: com.yourname.luftdaten.jobs.Q5SlidingWindowExtendedAverageFilter
+    entryClass: com.yourname.luftdaten.jobs.Q1AQIHazardLevelStatelessFilterSPS30
     args:
       - "my-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092"
       - "bid"
@@ -81,8 +81,8 @@ spec:
 
     taskmanager.numberOfTaskSlots: "4"
 
-    job.autoscaler.enabled: "false"
-    job.autoscaler.scaling.enabled: "false"
+    job.autoscaler.enabled: "true"
+    job.autoscaler.scaling.enabled: "true"
 
     # target utilization
     job.autoscaler.utilization.target: "0.7"
@@ -92,5 +92,5 @@ spec:
     # stabilize scaling decisions
     job.autoscaler.stabilization.interval: "30s"
     job.autoscaler.metrics.window: "1m"
-    job.autoscaler.vertex.max-parallelism: "8"
+    job.autoscaler.vertex.max-parallelism: "32"
     job.autoscaler.scale-down.interval: "30s"
