@@ -35,6 +35,7 @@ not special-case this: it draws what the data says.
 """
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -63,9 +64,29 @@ BAND = "#c9d6ea"
 SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4"]
 MARKERS = ["o", "s", "^", "D", "v"]
 
-# Infrastructure that runs whether or not a query does. Kafka, the operator and
-# the sink are shared by every run and their memory says nothing about the query.
-FLINK_POD = ("luftdaten-job",)
+# Pods whose memory belongs to the engine under test. Everything else in the
+# namespace -- Kafka, the Strimzi and Flink operators, the datagen job, the
+# latency sink -- runs whether or not a query does, and folding it in would
+# report the fixture rather than the system.
+def pod_role(pod):
+    """Stable role name for a pod, or None if it is fixture rather than engine.
+
+    Kubernetes appends a ReplicaSet hash and a pod suffix, which differ on every
+    run, so the raw pod name cannot be compared across the queries of a suite.
+    Flink pods collapse to JobManager/TaskManager; NebulaStream workers keep
+    their ordinal, because on the distributed topology worker 1 carries the
+    union and the sink and its memory is nothing like its peers' -- averaging
+    them together would hide the single most important fact about that
+    deployment.
+    """
+    if "taskmanager" in pod:
+        return "TaskManager"
+    if pod.startswith("luftdaten-job"):
+        return "JobManager"
+    m = re.match(r"(nebula-worker-\d+)", pod)
+    if m:
+        return m.group(1)
+    return None
 
 
 def short(name):
@@ -80,14 +101,6 @@ def elapsed_from(ts, qdir):
     if t0 is None:
         return (ts - ts.iloc[0]).dt.total_seconds()
     return ts.astype("int64") / 1e9 - t0
-
-
-def pod_role(pod):
-    if "taskmanager" in pod:
-        return "TaskManager"
-    if pod.startswith("luftdaten-job"):
-        return "JobManager"
-    return None
 
 
 def anchor(qdir):
@@ -133,13 +146,48 @@ def resample(x, y, grid):
     return np.interp(grid, x, y, left=np.nan, right=np.nan)
 
 
-def load_offered(qdir):
+def offered_total(qdir):
+    """Records the generator put on the topic, in preference order.
+
+    Integrating the observed rate curve instead -- the obvious thing -- measures
+    when the lag poller happened to start, not what the generator offered: on
+    five runs of an identically configured generator it reported a 14 % spread
+    that was pure sampling artifact.
+
+    The Flink harness records records_produced directly. The NebulaStream one
+    does not, so fall back to the topic's final high watermark, which is the
+    same quantity read off the broker, and only then to the configured
+    expectation -- flagged as such, since an expectation is not a measurement.
+    """
+    dg = metadata(qdir).get("datagen", {})
+    if "records_produced" in dg:
+        return float(dg["records_produced"])
+    tl = timeline_csv(qdir)
+    if tl:
+        samples, _ = load_input_curve(str(tl))
+        if samples:
+            return float(samples[-1][1])
+    # Last resort only, and it is a configuration rather than a measurement.
+    # NOT the suite's burst_pattern.csv, which looks like the right fallback and
+    # is not: patternTest_timeseries.py taps a single generator instance and
+    # stops at period+30s, so on the 3-instance distributed topology it captures
+    # 6.4M records over 330s where 30.2M were offered over 600s -- a third of
+    # the rate and half the run.
+    return float(dg.get("expected_records", np.nan))
+
+
+def timeline_csv(qdir):
     tl = [p for p in sorted(qdir.glob("*.csv"))
           if not p.name.startswith(("parallelism_", "resources_", "backpressure_",
                                     "throughput_", "checkpoints_"))]
+    return tl[-1] if tl else None
+
+
+def load_offered(qdir):
+    tl = timeline_csv(qdir)
     if not tl:
         return None
-    samples, _ = load_input_curve(str(tl[-1]))
+    samples, _ = load_input_curve(str(tl))
     series = rate_series(samples, window_s=10)
     if not series:
         return None
@@ -192,6 +240,22 @@ def load_parallelism(qdir):
     return df
 
 
+def draw_offered(ax, curves, grid):
+    lo, mid, hi = envelope(curves, grid)
+    ax.fill_between(grid, lo, hi, color=BAND, linewidth=0,
+                    label=f"min-max across {len(curves)} runs")
+    ax.plot(grid, mid, color=INK_MUTED, linewidth=1.3,
+            label="mean, from broker offsets")
+    # Headroom so the legend never sits on the burst peak, which is the one
+    # value a reader takes off this panel.
+    ax.set_ylim(0, float(np.nanmax(hi)) * 1.42)
+    ax.set_ylabel("offered\nrec/s", color=INK_MUTED, fontsize=8)
+    ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(
+        lambda v, _: f"{v/1000:,.0f}k" if v >= 1000 else f"{v:,.0f}"))
+    ax.legend(fontsize=7, frameon=False, labelcolor=INK_MUTED,
+              loc="upper right", ncol=2)
+
+
 def envelope(curves, grid):
     """min / mean / max across runs at each grid point."""
     stack = np.vstack([resample(x, y, grid) for x, y in curves])
@@ -212,15 +276,14 @@ def report(qdirs):
     rows = []
     for d in qdirs:
         r = {"query": short(d.name)}
-        # records_produced is the generator's own count, cross-checked against
-        # the topic's final high watermark. Integrating the observed rate curve
-        # instead would measure when the lag poller happened to start, not what
-        # the generator offered.
-        r["offered total"] = metadata(d).get("datagen", {}).get("records_produced", np.nan)
+        r["offered total"] = offered_total(d)
         res = load_resources(d)
         if res is not None:
-            tm = res[res["role"] == "TaskManager"]
-            g = tm.groupby("elapsed")[["cpu_m", "mem_mi"]].sum()
+            # Sum over every engine pod at each sample: on the distributed
+            # NebulaStream topology the work is spread over three workers, and
+            # looking at one of them would compare a third of that system
+            # against all of Flink.
+            g = res.groupby("elapsed")[["cpu_m", "mem_mi"]].sum()
             r["mem mean"], r["mem peak"] = g["mem_mi"].mean(), g["mem_mi"].max()
             r["cpu mean"], r["cpu peak"] = g["cpu_m"].mean(), g["cpu_m"].max()
         par = load_parallelism(d)
@@ -261,37 +324,51 @@ def main():
     if not args.output:
         sys.exit("-o is required unless --report")
 
-    figsize = ((args.width_pt / 72.27, args.height_in) if args.width_pt
-               else (9, args.height_in))
-    fig, (ax_load, ax_par, ax_mem) = plt.subplots(
-        3, 1, figsize=figsize, sharex=True,
-        gridspec_kw={"height_ratios": [1.3, 0.8, 1.3]})
-    fig.patch.set_facecolor("white")
-
-    # A grid long enough for the shortest run, so no panel extrapolates past
-    # the data of the run that ended first.
+    # The offered-load panel needs broker offsets. The distributed NebulaStream
+    # topology feeds workers over TCP with no broker in the path, so the panel
+    # is dropped there rather than filled with the generator-side capture, which
+    # covers one instance of three and stops at period+30s.
     offered = [c for c in (load_offered(d) for d in qdirs) if c is not None]
-    span = min(x.max() for x, _ in offered) if offered else 600.0
+    resources = {d: load_resources(d) for d in qdirs}
+
+    # A grid long enough only for the shortest run, so no panel extrapolates
+    # past the data of the run that ended first. Without offsets, fall back to
+    # how long the engine pods were actually sampled.
+    if offered:
+        span = min(x.max() for x, _ in offered)
+    else:
+        ends = [res["elapsed"].max() for res in resources.values() if res is not None]
+        span = min(ends) if ends else 600.0
+    span = max(float(span), 60.0)
     grid = np.linspace(0, span, 400)
 
-    # --- offered load -------------------------------------------------------
-    lo, mid, hi = envelope(offered, grid)
-    ax_load.fill_between(grid, lo, hi, color=BAND, linewidth=0,
-                         label=f"min-max across {len(offered)} runs")
-    ax_load.plot(grid, mid, color=INK_MUTED, linewidth=1.3, label="mean")
-    ax_load.set_ylim(bottom=0)
-    ax_load.set_ylabel("offered\nrec/s", color=INK_MUTED, fontsize=8)
-    ax_load.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(
-        lambda v, _: f"{v/1000:,.0f}k" if v >= 1000 else f"{v:,.0f}"))
-    ax_load.legend(fontsize=7, frameon=False, labelcolor=INK_MUTED,
-                   loc="upper right", ncol=2)
+    figsize = ((args.width_pt / 72.27, args.height_in) if args.width_pt
+               else (9, args.height_in))
+    # NebulaStream has no rescaling and the harness records no parallelism, so
+    # that panel is dropped rather than drawn empty; the figure is then two
+    # panels and the same script still serves both systems.
+    has_par = any(load_parallelism(d) is not None for d in qdirs)
+    ratios = ([1.3] if offered else []) + ([0.8] if has_par else []) + [1.3]
+    fig, axes = plt.subplots(len(ratios), 1, figsize=figsize, sharex=True,
+                             squeeze=False,
+                             gridspec_kw={"height_ratios": ratios})
+    axes = list(axes[:, 0])
+    ax_load = axes.pop(0) if offered else None
+    ax_par = axes.pop(0) if has_par else None
+    ax_mem = axes.pop(0)
+    fig.patch.set_facecolor("white")
 
+    # --- offered load -------------------------------------------------------
+    if offered:
+        draw_offered(ax_load, offered, grid)
+
+    # --- applied parallelism
     # --- applied parallelism ------------------------------------------------
     # Step, not line: parallelism changes at a rescale and holds in between.
     # Interpolating it would draw a ramp through values the job never ran at.
     # The window vertex exists only in the stateful queries, so its envelope is
     # over those runs alone and the legend says so.
-    for j, role in enumerate(("source", "window", "sink")):
+    for j, role in enumerate(("source", "window", "sink") if has_par else ()):
         curves = []
         for d in qdirs:
             par = load_parallelism(d)
@@ -326,16 +403,17 @@ def main():
                                 linewidth=0)
             ax_par.step(grid, hi, where="post", color=c, linewidth=1.4,
                         dashes=dash, label=f"{label}, min-max")
-    ax_par.set_ylabel("applied\nparallelism", color=INK_MUTED, fontsize=8)
-    ax_par.set_ylim(bottom=0)
-    ax_par.yaxis.set_major_locator(matplotlib.ticker.MaxNLocator(integer=True))
-    ax_par.set_ylim(0, max(3, ax_par.get_ylim()[1]))
-    ax_par.legend(fontsize=7, frameon=False, labelcolor=INK_MUTED,
-                  loc="upper left", ncol=3)
+    if has_par:
+        ax_par.set_ylabel("applied\nparallelism", color=INK_MUTED, fontsize=8)
+        ax_par.yaxis.set_major_locator(matplotlib.ticker.MaxNLocator(integer=True))
+        ax_par.set_ylim(0, max(3, ax_par.get_ylim()[1]))
+        ax_par.legend(fontsize=7, frameon=False, labelcolor=INK_MUTED,
+                      loc="upper left", ncol=3)
 
     # --- memory per pod role ------------------------------------------------
-    resources = {d: load_resources(d) for d in qdirs}
-    for j, role in enumerate(("TaskManager", "JobManager")):
+    roles = sorted({r for res in resources.values() if res is not None
+                    for r in res["role"].unique()})
+    for j, role in enumerate(roles):
         curves = []
         for d in qdirs:
             res = resources[d]
@@ -360,7 +438,8 @@ def main():
     ax_mem.legend(fontsize=7, frameon=False, labelcolor=INK_MUTED,
                   loc="lower right", ncol=2)
 
-    for ax in (ax_load, ax_par, ax_mem):
+    axes_all = [a for a in (ax_load, ax_par, ax_mem) if a is not None]
+    for ax in axes_all:
         ax.grid(True, color=GRID, linewidth=0.5, alpha=0.9)
         ax.set_axisbelow(True)
         for sp in ("top", "right"):
@@ -368,10 +447,10 @@ def main():
         for sp in ("left", "bottom"):
             ax.spines[sp].set_color(GRID)
         ax.tick_params(colors=INK_MUTED, labelsize=7)
-    ax_load.set_xlim(0, span)
+    axes_all[0].set_xlim(0, span)
 
     if args.title:
-        ax_load.set_title(args.title, color=INK, fontsize=9, loc="left", pad=4)
+        axes_all[0].set_title(args.title, color=INK, fontsize=9, loc="left", pad=4)
 
     fig.tight_layout()
     if args.width_pt:
