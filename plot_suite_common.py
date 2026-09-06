@@ -48,7 +48,13 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from analyze_all_results import load_input_curve, rate_series  # noqa: E402
+# The two repos keep the same parsers in differently named modules: the Flink
+# harness in analyze_all_results, the NebulaStream one in benchmark_analysis.
+# Same script, same figure, either system.
+try:
+    from analyze_all_results import load_input_curve, rate_series  # noqa: E402
+except ImportError:
+    from benchmark_analysis import load_input_curve, rate_series  # noqa: E402
 
 INK = "#0b0b0b"
 INK_MUTED = "#52514e"
