@@ -69,7 +69,7 @@ def main():
     ap.add_argument("--bucket-seconds", type=float, default=5.0)
     ap.add_argument("--width-pt", type=float, default=None,
                     help="LaTeX \\textwidth in TeX points; renders at exactly that width")
-    ap.add_argument("--height-in", type=float, default=3.6)
+    ap.add_argument("--height-in", type=float, default=4.6)
     ap.add_argument("--max-samples", type=int, default=1500000,
                     help="cap per query; p95 per 5s bucket is stable well below the full log")
     ap.add_argument("--title", default=None)
@@ -99,9 +99,15 @@ def main():
 
     figsize = ((args.width_pt / 72.27, args.height_in) if args.width_pt
                else (9, args.height_in))
-    fig, (ax_load, ax_lat) = plt.subplots(
-        2, 1, figsize=figsize, sharex=True,
-        gridspec_kw={"height_ratios": [1, 2]})
+    # Three panels, chosen by what actually varies between queries in a suite.
+    # Measured on the auto_off suite: offered load varies by 0.004%, TaskManager
+    # memory by 5-6%, and parallelism not at all with the autoscaler off -- so
+    # those are drawn once or stated in the text. CPU varies by 31% (mean) and
+    # 41% (peak), and latency by orders of magnitude, so both get one series per
+    # query.
+    fig, (ax_load, ax_lat, ax_cpu) = plt.subplots(
+        3, 1, figsize=figsize, sharex=True,
+        gridspec_kw={"height_ratios": [1, 2, 1.3]})
     fig.patch.set_facecolor("white")
 
     # --- offered load, drawn once ------------------------------------------
@@ -143,11 +149,37 @@ def main():
                     label=short(d.name))
     ax_lat.set_yscale("log")
     ax_lat.set_ylabel("p95 latency (ms)", color=INK_MUTED, fontsize=8)
-    ax_lat.set_xlabel("seconds since first sink record", color=INK_MUTED, fontsize=8)
+
+    # --- TaskManager CPU, one series per query ------------------------------
+    for i, d in enumerate(qdirs):
+        res = sorted(d.glob("resources_*.csv"))
+        if not res:
+            continue
+        df = pd.read_csv(res[-1], dtype=str)
+        df = df[df["pod"].astype(str).str.contains("taskmanager", na=False)].copy()
+        if df.empty:
+            continue
+        df["ts"] = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
+        df["cpu_m"] = pd.to_numeric(df["cpu"].astype(str).str.rstrip("m"),
+                                    errors="coerce")
+        df = df.dropna(subset=["ts", "cpu_m"]).sort_values("ts")
+        if df.empty:
+            continue
+        # Sum across TaskManagers at each sample, then re-base on this run's own
+        # first sample so the series lines up with the latency panel above.
+        g = df.groupby("ts", as_index=False)["cpu_m"].sum()
+        t0 = g["ts"].iloc[0]
+        ax_cpu.plot((g["ts"] - t0).dt.total_seconds(), g["cpu_m"],
+                    color=SERIES[i % len(SERIES)], linewidth=1.3,
+                    marker=MARKERS[i % len(MARKERS)], markersize=3.5,
+                    markevery=(i, max(1, len(g) // 10)), markeredgewidth=0)
+    ax_cpu.set_ylabel("TM CPU (m)", color=INK_MUTED, fontsize=8)
+    ax_cpu.set_ylim(bottom=0)
+    ax_cpu.set_xlabel("seconds since first sink record", color=INK_MUTED, fontsize=8)
     ax_lat.legend(fontsize=7, ncol=5, frameon=False, labelcolor=INK_MUTED,
                   loc="upper center", bbox_to_anchor=(0.5, 1.16))
 
-    for ax in (ax_load, ax_lat):
+    for ax in (ax_load, ax_lat, ax_cpu):
         ax.grid(True, color=GRID, linewidth=0.5, alpha=0.9)
         ax.set_axisbelow(True)
         for sp in ("top", "right"):
