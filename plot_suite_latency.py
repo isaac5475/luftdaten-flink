@@ -15,13 +15,15 @@ This draws the load ONCE and overlays the five latency curves, which is also
 the comparison the text actually makes: which query degrades under the burst
 and which does not. Sequential runs share a common ELAPSED-time base even
 though they ran at different wall-clock times, so overlaying them is
-meaningful; the x axis is seconds since each run's own first sink record.
+meaningful; the x axis is seconds since each run's generator began producing,
+taken from run_metadata, so latency, load and CPU share one origin.
 
 Latency is p95 per bucket on a log axis. Mean as well would be ten lines; the
 per-query numbers belong in a table, where they are exact rather than read off
 a log scale.
 """
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -42,6 +44,28 @@ INK_MUTED = "#52514e"
 GRID = "#d8d7d2"
 SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300"]
 MARKERS = ["o", "s", "^", "D", "v", "P", "X", "*"]
+
+
+def anchor(qdir):
+    """Epoch second at which the generator started producing, from run_metadata.
+
+    Every panel shares this origin. Rebasing each panel on its own first sample
+    is not equivalent: the lag poller starts ~20 s before production, the sink
+    starts after it, and the resource sampler starts somewhere else again, so
+    per-panel origins slide the burst by tens of seconds relative to the latency
+    and CPU it caused -- and the offered-load panel, drawn from one run, would
+    not line up with the four other runs' curves beneath it at all.
+
+    Returns None when metadata is missing; callers fall back to the first
+    observed sample, which is the old behaviour.
+    """
+    meta = sorted(qdir.glob("run_metadata/*.json"))
+    if not meta:
+        return None
+    try:
+        return float(json.loads(meta[-1].read_text())["production_start_epoch"])
+    except (ValueError, KeyError, json.JSONDecodeError):
+        return None
 
 
 def short(name):
@@ -124,7 +148,9 @@ def main():
         series = rate_series(samples, window_s=10)
         if not series:
             continue
-        t0 = series[0][0]
+        t0 = anchor(d)
+        if t0 is None:
+            t0 = series[0][0]
         ax_load.plot([t - t0 for t, _ in series], [r for _, r in series],
                      color=INK_MUTED, linewidth=1.3)
         ax_load.set_ylim(bottom=0)
@@ -141,7 +167,8 @@ def main():
         lat_ms, sink_ms = read(log, args.max_samples)
         if lat_ms.size == 0:
             continue
-        t0_ms = float(sink_ms.min())
+        t0 = anchor(d)
+        t0_ms = t0 * 1000.0 if t0 is not None else float(sink_ms.min())
         x, y = bucket_p95(lat_ms, sink_ms, t0_ms, args.bucket_seconds)
         ax_lat.plot(x, y, color=SERIES[i % len(SERIES)], linewidth=1.4,
                     marker=MARKERS[i % len(MARKERS)], markersize=3.5,
@@ -165,17 +192,19 @@ def main():
         df = df.dropna(subset=["ts", "cpu_m"]).sort_values("ts")
         if df.empty:
             continue
-        # Sum across TaskManagers at each sample, then re-base on this run's own
-        # first sample so the series lines up with the latency panel above.
+        # Sum across TaskManagers at each sample, then re-base on production
+        # start so the series lines up with the latency panel above.
         g = df.groupby("ts", as_index=False)["cpu_m"].sum()
-        t0 = g["ts"].iloc[0]
-        ax_cpu.plot((g["ts"] - t0).dt.total_seconds(), g["cpu_m"],
+        t0 = anchor(d)
+        elapsed = (g["ts"].astype("int64") / 1e9 - t0 if t0 is not None
+                   else (g["ts"] - g["ts"].iloc[0]).dt.total_seconds())
+        ax_cpu.plot(elapsed, g["cpu_m"],
                     color=SERIES[i % len(SERIES)], linewidth=1.3,
                     marker=MARKERS[i % len(MARKERS)], markersize=3.5,
                     markevery=(i, max(1, len(g) // 10)), markeredgewidth=0)
     ax_cpu.set_ylabel("TM CPU (m)", color=INK_MUTED, fontsize=8)
     ax_cpu.set_ylim(bottom=0)
-    ax_cpu.set_xlabel("seconds since first sink record", color=INK_MUTED, fontsize=8)
+    ax_cpu.set_xlabel("seconds since the generator started producing", color=INK_MUTED, fontsize=8)
     ax_lat.legend(fontsize=7, ncol=5, frameon=False, labelcolor=INK_MUTED,
                   loc="upper center", bbox_to_anchor=(0.5, 1.16))
 
