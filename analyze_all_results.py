@@ -327,6 +327,29 @@ def classify_phases(samples, design_mean_rate, window_s=10):
 
 
 def latency_by_phase(recv_ms, lat_ms, phases):
+    """Bucket each sample by the input phase it was PRODUCED in.
+
+    Classified by production time (sink time minus latency, since latency is
+    measured from the record's datagenTimestamp), NOT by sink time.
+
+    Sink time is the obvious choice and it is wrong: it labels a record by what
+    the generator was doing when the record came OUT, so everything the burst
+    pushed into the backlog gets labelled "baseline" as it drains, and the
+    baseline figure then describes burst recovery rather than steady state.
+    Measured on Q1 of the 20260902_175109 suite, 27.6% of baseline-labelled
+    samples fell within 30s of a burst end and dragged baseline p95 from 97ms to
+    20,853ms -- a 215x overstatement. Q3 went 291ms -> 15,694ms (54x). The effect
+    tracked backlog size: Q2/Q4/Q5, with backlogs of 115k/500k/21k against Q1's
+    1.48M, moved by under 5%.
+
+    Attributing by production time puts the drain cost in the burst bucket that
+    caused it, which is where a reader looking for "what did the burst cost"
+    expects to find it, and leaves baseline describing genuine steady state.
+
+    NOTE for archived reports: runs analysed before this change carry the
+    sink-time attribution, so their baseline percentiles are inflated for any
+    query that built a backlog. Regenerate rather than compare across the two.
+    """
     buckets = defaultdict(list)
     if not phases:
         return {}
@@ -334,7 +357,7 @@ def latency_by_phase(recv_ms, lat_ms, phases):
     import bisect
 
     for ms, latency in zip(recv_ms, lat_ms):
-        t = ms / 1000.0
+        t = (ms - latency) / 1000.0
         i = bisect.bisect_right(starts, t) - 1
         if i < 0:
             continue
@@ -657,6 +680,8 @@ def print_run(run_dir, queries):
     if any(q.get("latency_by_phase") for q in queries):
         print()
         print("LATENCY by input phase (ms, p50 / p95) — burst = >=1.5x design mean rate, idle = <0.2x")
+        print("  phase = the input rate when the record was PRODUCED, so burst-backlog drain")
+        print("  is charged to the burst that caused it, not to the baseline it drains into.")
         print(f"  {'query':<40} {'burst':>18} {'baseline':>18} {'idle':>18} {'drain':>18}")
         for q in queries:
             by = q.get("latency_by_phase") or {}
