@@ -556,14 +556,22 @@ progress_bar "$OBSERVE_SECONDS"
 # recovery tail is in the data instead of being cut off mid-drain.
 # ---------------------------------------------------------------------------
 # The stop condition is "the pipeline has stopped producing output", measured
-# directly from the growth of rtracker's latency log. Two conditions that look
-# equivalent are NOT usable here:
-#   * consumer-group lag == 0 — it returns to zero for ~110-120s BETWEEN the two
-#     bursts (the generator's schedule is silent for the last 40% of every
-#     period), so a lag-only gate would stop the run halfway through;
+# directly from the growth of rtracker's latency log, NOT from consumer lag and
+# NOT from the datagen Job's completion:
 #   * `kubectl wait --for=condition=complete job/datagen-run` — the Job only
 #     completes at duration + CSV-load, well after the last record is consumed.
-# Lag is still recorded, as a cross-check, but the log is what decides.
+#   * consumer-group lag == 0 — safe to use only with DATAGEN_SPREAD_BASELINE=1.
+#     WITHOUT that flag the generator falls silent for the last 40% of every
+#     period (metadata: expected_silent_tail_seconds_per_period=120), lag drains
+#     to zero mid-run, and a lag-only gate stops the run halfway through. WITH
+#     the flag the baseline is continuous and lag never reaches zero until the
+#     end: measured over 100-290s of the 20260902_175109 suite, offered rate
+#     stays at 18-21k/s and the minimum lag is 4,508 records, with no zero-lag
+#     sample in any of the five runs.
+# The log-growth gate is kept because it is correct under BOTH generator
+# schedules, which lag is not. Lag is still recorded as a cross-check
+# (final_consumer_lag in run_metadata) and it is what evidences that the backlog
+# actually emptied.
 RTRACKER_POD=$(kubectl get pod -l app=rtracker -o jsonpath='{.items[0].metadata.name}')
 DRAIN_TIMEOUT=${DRAIN_TIMEOUT:-240}
 LOG_STABLE_SECONDS=${LOG_STABLE_SECONDS:-45}
