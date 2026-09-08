@@ -36,6 +36,14 @@ Panels, top to bottom:
                        load generator is silent for ~40% of every period and a
                        straight line across that hole reads as steady traffic.
 
+Panels 3 and 6 (parallelism, memory) are INVARIANT across the queries of a
+fixed-parallelism suite -- plot_suite_common.py draws them once for the whole
+suite, with the measured spread as evidence. Repeating them in five per-query
+figures spends five panels to say the same thing five times, so
+`--panels input,backlog,backpressure,cpu,latency` drops them and leaves only
+what actually differs per query. Under an autoscaler parallelism DOES vary, so
+it stays in the default set.
+
 Deliberate choices worth knowing:
   * Latency rows are sorted by receive timestamp before plotting. rtracker's 16
     worker threads write 3-7% of lines out of order (inversions up to ~4s), so
@@ -44,6 +52,13 @@ Deliberate choices worth knowing:
     same vertex keeps the same colour across panels.
   * Rescale/restart markers come from the Kubernetes event stream in the
     timeline CSV.
+  * t=0 is the instant the generator produced its first record
+    (production_start_epoch, from run_metadata) -- the SAME origin the suite
+    figures use, so a burst sits at the same x in every figure of the thesis.
+    Falling back to "earliest sample of anything" is not equivalent: the lag
+    poller starts ~20s before production and the sink starts after it, which
+    slides the burst by tens of seconds relative to the load that caused it.
+    Runs with no metadata still get the old fallback.
 """
 
 import argparse
@@ -75,6 +90,10 @@ IDLE_BAND = "#e8e7e3"
 # one continuous line. 6 colours x 8 markers repeat only after 24 pods.
 MARKERS = ["o", "s", "^", "D", "v", "P", "X", "*"]
 
+# Panel order is fixed: load at the top, then what the system did with it, then
+# the latency it produced. --panels selects a subset, it does not reorder.
+ALL_PANELS = ["input", "backlog", "parallelism", "backpressure", "cpu", "memory", "latency"]
+
 
 # ------------------------------------------------------------------- discovery
 
@@ -100,6 +119,25 @@ def find_latency_path(run_dir):
         if os.path.exists(path):
             return path
     return None
+
+
+def production_anchor(run_dir):
+    """UTC timestamp of the generator's first produced record, or None.
+
+    Shared with plot_suite_common.py / plot_suite_latency.py so that a burst
+    lands at the same x in the per-query figure and in the suite figures.
+    """
+    meta = sorted(glob.glob(os.path.join(run_dir, "run_metadata", "*.json")))
+    if not meta:
+        return None
+    try:
+        import json
+
+        with open(meta[-1]) as fh:
+            epoch = float(json.load(fh)["production_start_epoch"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return pd.to_datetime(epoch, unit="s", utc=True)
 
 
 def open_maybe_gzip(path):
@@ -452,6 +490,15 @@ def main():
         default="luftdaten-job,nebula-worker,nebula-cli",
         help="comma-separated pod-name prefixes summed into the resource panels",
     )
+    ap.add_argument(
+        "--panels",
+        default=",".join(ALL_PANELS),
+        help="comma-separated subset of panels to draw, in this order: "
+        + ", ".join(ALL_PANELS)
+        + ". A panel is still skipped when its data is missing. Drop "
+        "parallelism,memory for a suite whose shared conditions are already "
+        "plotted once by plot_suite_common.py.",
+    )
     ap.add_argument("--title", default=None, help="figure title (default: directory name)")
     args = ap.parse_args()
 
@@ -489,12 +536,21 @@ def main():
     if design_mean is None and not rate_df.empty:
         design_mean = float(rate_df["rate"].mean())
 
-    # Time origin: the earliest thing we know about, so no panel starts off-frame.
-    t0_candidates = [lat["ts"].min()]
-    for frame, col in ((par, "ts"), (res, "ts"), (bp, "ts"), (rate_df, "ts"), (pending, "ts")):
-        if not frame.empty:
-            t0_candidates.append(frame[col].min())
-    t0 = min(t0_candidates)
+    # Time origin: the instant the generator started producing. Everything on
+    # the x axis is then "seconds of load", directly comparable with the suite
+    # figures. Samples that predate it (the lag poller starts first) get
+    # negative seconds, which is correct rather than something to hide.
+    t0 = production_anchor(run_dir)
+    x_label = "time since generator started producing (s)"
+    if t0 is None:
+        t0_candidates = [lat["ts"].min()]
+        for frame, col in ((par, "ts"), (res, "ts"), (bp, "ts"), (rate_df, "ts"), (pending, "ts")):
+            if not frame.empty:
+                t0_candidates.append(frame[col].min())
+        t0 = min(t0_candidates)
+        x_label = "time since start of run (s)"
+        print("note: no production_start_epoch in run_metadata; "
+              "x axis falls back to the earliest sample of any series")
 
     def secs(series):
         return (series - t0).dt.total_seconds()
@@ -502,17 +558,39 @@ def main():
     restart_secs = [(r - t0).total_seconds() for r in restarts]
     bands = idle_spans(rate_df, design_mean, t0)
 
-    panels = [
-        ("input", not rate_df.empty),
-        ("backlog", not (pending.empty and lag_df.empty)),
-        ("parallelism", not par.empty),
-        ("backpressure", not bp.empty),
-        ("cpu", not res.empty),
-        ("memory", not res.empty),
-        ("latency", True),
+    # A span that runs to the end of the rate curve is the post-run DRAIN, not a
+    # gap in the generated pattern. The distinction matters: under
+    # DATAGEN_SPREAD_BASELINE=1 the generator produces continuously for the whole
+    # run, so a band labelled "generator idle" would assert the opposite of what
+    # the run actually did.
+    last_sec = (rate_df["ts"].max() - t0).total_seconds() if not rate_df.empty else None
+    band_labels = [
+        "generator finished — drain"
+        if last_sec is not None and b >= last_sec - 1
+        else "generator idle"
+        for _, b in bands
     ]
+
+    have = {
+        "input": not rate_df.empty,
+        "backlog": not (pending.empty and lag_df.empty),
+        "parallelism": not par.empty,
+        "backpressure": not bp.empty,
+        "cpu": not res.empty,
+        "memory": not res.empty,
+        "latency": True,
+    }
+    wanted = [p.strip() for p in args.panels.split(",") if p.strip()]
+    unknown = [p for p in wanted if p not in have]
+    if unknown:
+        sys.exit(f"error: unknown panel(s) {', '.join(unknown)}; choose from {', '.join(ALL_PANELS)}")
     styles = pod_styles(res)
-    active = [name for name, present in panels if present]
+    active = [name for name in ALL_PANELS if name in wanted and have[name]]
+    if not active:
+        sys.exit("error: none of the requested panels has any data")
+    dropped = [name for name in ALL_PANELS if name in wanted and not have[name]]
+    if dropped:
+        print(f"note: no data for {', '.join(dropped)}; panel(s) skipped")
     fig, axes = plt.subplots(
         len(active), 1, figsize=(13, 2.5 * len(active)), sharex=True, facecolor="white"
     )
@@ -521,11 +599,12 @@ def main():
     ax_by = dict(zip(active, axes))
 
     def decorate(ax, first=False):
+        seen = set()
         for i, (a, b) in enumerate(bands):
-            ax.axvspan(
-                a, b, color=IDLE_BAND, zorder=0,
-                label="generator idle" if (first and i == 0) else None,
-            )
+            label = band_labels[i]
+            show = first and label not in seen
+            seen.add(label)
+            ax.axvspan(a, b, color=IDLE_BAND, zorder=0, label=label if show else None)
         for i, x in enumerate(restart_secs):
             ax.axvline(
                 x, color=INK_MUTED, linestyle=":", linewidth=1.1, alpha=0.8, zorder=1,
@@ -603,24 +682,28 @@ def main():
                             title, secs)
 
     # 7 — latency
-    ax = ax_by["latency"]
-    decorate(ax)
-    x = secs(lat["ts"])
-    ax.plot(x, lat["p50"], color=SERIES[0], linewidth=1.8, label=f"p50 ({args.bucket_seconds}s buckets)")
-    ax.plot(x, lat["p95"], color=SERIES[1], linewidth=1.6, linestyle="--", label=f"p95 ({args.bucket_seconds}s buckets)")
-    ax.set_yscale("log")
-    style_axis(ax, "latency (ms, log scale)", "End-to-end latency — gaps are real: no records arrived there")
-    ax.legend(fontsize=8, loc="upper right", frameon=False, labelcolor=INK_MUTED)
+    ax = ax_by.get("latency")
+    if ax is not None:
+        decorate(ax)
+        x = secs(lat["ts"])
+        ax.plot(x, lat["p50"], color=SERIES[0], linewidth=1.8,
+                label=f"p50 ({args.bucket_seconds}s buckets)")
+        ax.plot(x, lat["p95"], color=SERIES[1], linewidth=1.6, linestyle="--",
+                label=f"p95 ({args.bucket_seconds}s buckets)")
+        ax.set_yscale("log")
+        style_axis(ax, "latency (ms, log scale)",
+                   "End-to-end latency — gaps are real: no records arrived there")
+        ax.legend(fontsize=8, loc="upper right", frameon=False, labelcolor=INK_MUTED)
 
-    axes[-1].set_xlabel("time since start of run (s)", color=INK_MUTED, fontsize=9)
+    axes[-1].set_xlabel(x_label, color=INK_MUTED, fontsize=9)
     title = args.title or os.path.basename(run_dir.rstrip("/"))
     fig.suptitle(title, color=INK, fontsize=12, x=0.01, ha="left", y=0.997)
     fig.tight_layout(rect=(0, 0, 1, 0.985))
     fig.savefig(args.output, dpi=150, facecolor="white")
     print(f"Saved to {args.output}")
     if bands:
-        total_idle = sum(b - a for a, b in bands)
-        print(f"  shaded {len(bands)} idle stretch(es), {total_idle:.0f}s total with no input")
+        for (a, b), label in zip(bands, band_labels):
+            print(f"  shaded {a:.0f}-{b:.0f}s ({b - a:.0f}s, no input): {label}")
 
 
 if __name__ == "__main__":
