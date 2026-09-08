@@ -333,6 +333,38 @@ def load_resources(path, pod_prefixes):
     return df[["ts", "pod", "role", "cpu_m", "mem_mi"]].sort_values("ts")
 
 
+# A vertex's colour follows its ROLE, not its position in a groupby. vertex_id
+# is a hash, so grouping by it orders the vertices differently in every query --
+# which made the Source orange in the Q1 figure and blue in the Q2 figure, with
+# five of these figures sitting side by side in the same chapter.
+VERTEX_ROLES = ["source", "window", "sink"]
+ROLE_COLOUR = {"source": SERIES[0], "window": SERIES[1], "sink": SERIES[2]}
+
+
+def vertex_role(name):
+    """Source / window / sink from the vertex's display name.
+
+    Three roles, not two: the windowed queries put a keyed window operator
+    between source and sink, and folding it into "sink" would give two vertices
+    the same colour.
+    """
+    name = str(name)
+    if name.startswith("Source"):
+        return "source"
+    if name.startswith("Sink"):
+        return "sink"
+    return "window"
+
+
+def role_sorted(df, name_col="vertex_name"):
+    """(role, name, group) per vertex, in source -> window -> sink order."""
+    out = []
+    for _, group in df.groupby("vertex_id", sort=False):
+        name = group[name_col].iloc[0]
+        out.append((vertex_role(name), name, group))
+    return sorted(out, key=lambda t: (VERTEX_ROLES.index(t[0]), str(t[1])))
+
+
 def load_backpressure(path):
     if not path or not os.path.exists(path):
         return pd.DataFrame()
@@ -628,8 +660,8 @@ def main():
         ax = ax_by["backlog"]
         decorate(ax)
         if not pending.empty:
-            for i, (vertex, group) in enumerate(pending.groupby("vertex_name")):
-                ax.plot(secs(group["ts"]), group["pending"], color=SERIES[i % len(SERIES)],
+            for role, vertex, group in role_sorted(pending):
+                ax.plot(secs(group["ts"]), group["pending"], color=ROLE_COLOUR[role],
                         linewidth=1.8, label=f"pendingRecords — {truncate(vertex, 30)}")
             title = "Backlog — source pendingRecords (true backlog)"
         else:
@@ -644,10 +676,9 @@ def main():
     if "parallelism" in ax_by:
         ax = ax_by["parallelism"]
         decorate(ax)
-        for i, (_, group) in enumerate(par.groupby("vertex_id")):
+        for role, vertex, group in role_sorted(par):
             ax.step(secs(group["ts"]), group["parallelism"], where="post",
-                    color=SERIES[i % len(SERIES)], linewidth=1.8,
-                    label=truncate(group["vertex_name"].iloc[0]))
+                    color=ROLE_COLOUR[role], linewidth=1.8, label=truncate(vertex))
         style_axis(ax, "parallelism", "Applied parallelism per vertex")
         ax.legend(fontsize=8, loc="upper right", frameon=False, labelcolor=INK_MUTED)
 
@@ -655,14 +686,20 @@ def main():
     if "backpressure" in ax_by:
         ax = ax_by["backpressure"]
         decorate(ax)
-        for i, (_, group) in enumerate(bp.groupby("vertex_id")):
-            colour = SERIES[i % len(SERIES)]
-            name = truncate(group["vertex_name"].iloc[0], 34)
-            ax.plot(secs(group["ts"]), group["backpressure_pct"], color=colour, linewidth=1.8,
-                    label=f"backpressured — {name}")
+        vertices = role_sorted(bp)
+        for role, vertex, group in vertices:
+            colour = ROLE_COLOUR[role]
+            name = truncate(vertex, 34)
             ax.plot(secs(group["ts"]), group["busy_pct"], color=colour, linewidth=1.4,
                     linestyle="--", alpha=0.85, label=f"busy — {name}")
-        ax.set_ylim(-4, 104)
+            ax.plot(secs(group["ts"]), group["backpressure_pct"], color=colour, linewidth=1.8,
+                    label=f"backpressured — {name}")
+        # The axis is a percentage, so it stops at 100; the extra headroom above
+        # it is blank space for the legend, which otherwise lands on the curves
+        # (six entries for a three-vertex query).
+        legend_rows = math.ceil(2 * len(vertices) / 2)
+        ax.set_ylim(-4, 100 + 17 * legend_rows)
+        ax.set_yticks([0, 20, 40, 60, 80, 100])
         style_axis(ax, "% of wall time", "Busy (dashed) and backpressured (solid) time per vertex")
         ax.legend(fontsize=7, loc="upper right", frameon=False, ncol=2, labelcolor=INK_MUTED)
 
