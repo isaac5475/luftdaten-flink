@@ -110,6 +110,12 @@ def check_nul_corruption(path, probe_bytes=4 * 1024 * 1024):
 # ---------------------------------------------------------------- latency stats
 
 
+# A millisecond epoch has 13 digits from 2001-09-09 until 2286. Anything
+# outside this is not a timestamp, whatever else it may be.
+EPOCH_MS_MIN = 1_000_000_000_000
+EPOCH_MS_MAX = 10_000_000_000_000
+
+
 def load_latency(path):
     """Stream the whole file. Returns (recv_ms, latency_ms) lists plus counters.
 
@@ -145,6 +151,22 @@ def load_latency(path):
                 datagen_ms = int(parts[-2])
                 recv_ms = int(parts[-1])
             except ValueError:
+                bad += 1
+                continue
+            # Both fields must actually be millisecond epochs. This is the check
+            # that matters: rtracker DERIVES the latency from the timestamps, so
+            # when a torn write splices a bad timestamp in, the arithmetic stays
+            # self-consistent and latency == recv - datagen still holds. The two
+            # bad lines in the NebulaStream Q3 log both pass that test -- one
+            # carries a 17-digit timestamp, the other an 8-digit one, and each
+            # has the matching absurd latency to go with it. Range-checking the
+            # timestamps is what catches them.
+            if not (EPOCH_MS_MIN <= datagen_ms < EPOCH_MS_MAX
+                    and EPOCH_MS_MIN <= recv_ms < EPOCH_MS_MAX):
+                bad += 1
+                continue
+            # A sink cannot emit a record before the generator produced it.
+            if latency < 0:
                 bad += 1
                 continue
             # Tolerance of 1ms, not 0: the latency field is written as a float
