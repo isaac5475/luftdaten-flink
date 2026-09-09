@@ -704,17 +704,22 @@ def load_resources(path, prefix=DEFAULT_POD_PREFIX):
     if not path or not os.path.exists(path):
         return None
     cpu, mem, distinct = [], [], set()
+    rows = []
     with open(path, newline="") as fh:
         for row in csv.DictReader(fh):
             pod = str(row.get("pod", ""))
             if not pod.startswith(prefix):
                 continue
-            c, m = parse_cpu(row.get("cpu")), parse_mem(row.get("memory"))
-            if c is not None:
-                cpu.append(c)
-                distinct.add(c)
-            if m is not None:
-                mem.append(m)
+            rows.append((parse_iso_epoch(row.get("timestamp")), row))
+    # Sorted by time: the FIRST memory sample is what says whether the process
+    # started fresh, and the sampler does not guarantee row order.
+    for _, row in sorted(rows, key=lambda r: (r[0] is None, r[0])):
+        c, m = parse_cpu(row.get("cpu")), parse_mem(row.get("memory"))
+        if c is not None:
+            cpu.append(c)
+            distinct.add(c)
+        if m is not None:
+            mem.append(m)
     if not cpu:
         return None
     return {
@@ -722,9 +727,28 @@ def load_resources(path, prefix=DEFAULT_POD_PREFIX):
         "cpu_peak_m": max(cpu),
         "mem_mean_mi": statistics.fmean(mem) if mem else None,
         "mem_peak_mi": max(mem) if mem else None,
+        "mem_first_mi": mem[0] if mem else None,
         "samples": len(cpu),
         "distinct_cpu_values": len(distinct),
     }
+
+
+def observed_engine_pods(path, prefix):
+    """Distinct engine pod names seen in a run's resource samples.
+
+    The fallback for runs recorded before run.sh wrote nebula_worker_pod into
+    run_metadata -- which is every archived suite, i.e. exactly the ones that
+    need checking.
+    """
+    if not path or not os.path.exists(path):
+        return []
+    pods = set()
+    with open(path, newline="") as fh:
+        for row in csv.DictReader(fh):
+            pod = str(row.get("pod", ""))
+            if pod.startswith(prefix):
+                pods.add(pod)
+    return sorted(pods)
 
 
 def load_backpressure(path):
@@ -877,6 +901,9 @@ def analyse_query(query_dir, pod_prefix=None, latency_path=None, name=None):
     result["resources"] = load_resources(
         newest(os.path.join(query_dir, "resources_*.csv")), prefix=prefix
     )
+    result["engine_pods"] = observed_engine_pods(
+        newest(os.path.join(query_dir, "resources_*.csv")), prefix
+    )
     result["backpressure"] = load_backpressure(newest(os.path.join(query_dir, "backpressure_*.csv")))
     result["scaling_events"] = scaling_events(timeline)
     if result["backpressure"] is None:
@@ -910,6 +937,63 @@ def fmt(value, spec=".1f", dash="-"):
     if value is None or (isinstance(value, float) and math.isnan(value)):
         return dash
     return format(value, spec)
+
+
+# First memory sample / peak, above which a process is judged to have started
+# on an inherited heap rather than fresh.
+WARM_START_RATIO = 0.85
+
+
+def shared_worker_pods(queries):
+    """Queries in this suite that ran on a worker process another query used.
+
+    A suite runs its queries back to back against one long-lived Deployment. If
+    the engine pod is not restarted between them, the second query onwards
+    starts on the previous query's heap, and per-query memory stops being a
+    property of the query.
+
+    The restart COUNT cannot detect this -- it stays 0 precisely because the
+    container never restarted, it just kept running -- so the pod name is what
+    has to be compared. Measured on the NebulaStream suite 20260827_224839: one
+    pod served Q1, Q2, Q5 and Q3; Q1 grew 159 -> 1,078 Mi on a fresh process and
+    the other three then started at 950, 869 and 875 Mi. The suite's 329% memory
+    spread was run order, not query cost.
+
+    The pod NAME alone is not enough to decide this, and getting that wrong in
+    either direction matters. Flink's TaskManager carries a stable ordinal name
+    (luftdaten-job-taskmanager-1-1) that a genuinely new pod reuses on every
+    query, so name-sharing there is the normal case, not a defect. What actually
+    separates the two is whether the process started at its memory plateau: a
+    fresh engine starts well below it and climbs. Measured, first sample over
+    peak: Flink Q1/Q3/Q4/Q5 = 0.45-0.46 (fresh), Flink Q2 = 0.98 (warm, a real
+    one); NebulaStream Q1 = 0.15 and Q4 = 0.78 (fresh), Q2/Q3/Q5 = 0.89-0.99
+    (warm). WARM_START_RATIO sits between those clusters -- a picked cut, not a
+    test, but the gap it splits is wide.
+
+    Returns [(query, pod, first_mi, peak_mi)] for queries that both share a pod
+    with another query and started warm.
+    """
+    by_pod = defaultdict(list)
+    for q in queries:
+        pods = [(q.get("metadata") or {}).get("nebula_worker_pod")]
+        if not pods[0]:
+            pods = q.get("engine_pods") or []
+        for pod in pods:
+            if pod:
+                by_pod[pod].append(q)
+
+    warm = []
+    for pod, group in sorted(by_pod.items()):
+        if len(group) < 2:
+            continue
+        for q in group:
+            res = q.get("resources") or {}
+            first, peak = res.get("mem_first_mi"), res.get("mem_peak_mi")
+            if not first or not peak:
+                continue
+            if first / peak >= WARM_START_RATIO:
+                warm.append((q["name"], pod, first, peak))
+    return warm
 
 
 def print_run(run_dir, queries):
@@ -1079,6 +1163,22 @@ def print_run(run_dir, queries):
                     f"    {vertex[:56]:<56} busy {fmt(d['busy_mean_pct'], '5.1f')}/{fmt(d['busy_max_pct'], '5.1f')}  "
                     f"backpressured {fmt(d['backpressured_mean_pct'], '5.1f')}/{fmt(d['backpressured_max_pct'], '5.1f')}"
                 )
+
+    warm = shared_worker_pods(queries)
+    if warm:
+        print()
+        print("!! WARM ENGINE PROCESS — per-query MEMORY is not attributable for these")
+        for name, pod, first, peak in warm:
+            print(f"   {name[:40]:<40} started at {first:,.0f} Mi of a {peak:,.0f} Mi peak "
+                  f"({first / peak:.0%})  pod {pod}")
+        print("   These queries began on a heap an earlier query in the suite left behind.")
+        print("   Report memory only for the queries that started fresh, or re-run with")
+        print("   RESTART_WORKER_BETWEEN_QUERIES=true. CPU is a rate and is unaffected.")
+
+    if any((q.get("metadata") or {}).get("restart_worker_between_queries") is False
+           for q in queries):
+        print()
+        print("!! This suite ran with RESTART_WORKER_BETWEEN_QUERIES=false.")
 
     problems = [(q["name"], q["issues"]) for q in queries if q.get("issues")]
     if problems:
