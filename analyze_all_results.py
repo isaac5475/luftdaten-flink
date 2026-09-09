@@ -111,7 +111,24 @@ def check_nul_corruption(path, probe_bytes=4 * 1024 * 1024):
 
 
 def load_latency(path):
-    """Stream the whole file. Returns (recv_ms, latency_ms) lists plus counters."""
+    """Stream the whole file. Returns (recv_ms, latency_ms) lists plus counters.
+
+    Every rtracker line carries its own check: field 0 is the latency and the
+    last two fields are the datagen and receive timestamps it was derived from,
+    so a well-formed line satisfies latency == recv - datagen exactly. Lines
+    that fail it are torn writes -- rtracker runs 16 worker threads onto one
+    log, and two of them occasionally interleave inside a single line, splicing
+    one record's timestamp into another's.
+
+    Rejecting them matters out of all proportion to how many there are. The
+    NebulaStream Q3 log of the 20260827_224839 suite contains exactly two bad
+    lines in 26,508,791, one with a spliced 17-digit timestamp and one with a
+    truncated 8-digit one. Two samples cannot move a percentile, but they took
+    that query's reported mean to -674,308,795 ms and its max to
+    1,787,851,116,610 ms -- an epoch, printed as a latency. The Flink logs of
+    the 20260902_175109 suite carry none, which is why this went unnoticed:
+    the defect only shows up at the output rates the NebulaStream runs reach.
+    """
     recv, lat = [], []
     bad = 0
     with open_maybe_gzip(path) as fh:
@@ -124,10 +141,19 @@ def load_latency(path):
                 bad += 1
                 continue
             try:
-                lat.append(float(parts[0]))
-                recv.append(int(parts[-1]))
+                latency = float(parts[0])
+                datagen_ms = int(parts[-2])
+                recv_ms = int(parts[-1])
             except ValueError:
                 bad += 1
+                continue
+            # Tolerance of 1ms, not 0: the latency field is written as a float
+            # and the timestamps as integers.
+            if abs(latency - (recv_ms - datagen_ms)) > 1:
+                bad += 1
+                continue
+            lat.append(latency)
+            recv.append(recv_ms)
     return recv, lat, bad
 
 
@@ -368,6 +394,192 @@ def latency_by_phase(recv_ms, lat_ms, phases):
     return {k: describe(v) for k, v in buckets.items()}
 
 
+def production_epoch(metadata, samples):
+    """Epoch second the generator started producing; falls back to the first
+    lag sample, which is the only origin older runs offer."""
+    try:
+        return float((metadata or {})["production_start_epoch"])
+    except (KeyError, TypeError, ValueError):
+        return samples[0][0] if samples else 0.0
+
+
+def burst_windows(phases, min_seconds=20):
+    """Contiguous (start, end) spans labelled burst, in run-relative seconds.
+
+    Short spans are dropped: the 10s-smoothed rate crosses 1.5x the design mean
+    for a sample or two on the way into and out of a real burst, and those
+    slivers would otherwise be reported as extra bursts.
+    """
+    spans, start, prev_end = [], None, None
+    for t0, t1, label, _ in phases:
+        if label == "burst":
+            if start is None:
+                start = t0
+            prev_end = t1
+        elif start is not None:
+            spans.append((start, prev_end))
+            start = None
+    if start is not None:
+        spans.append((start, prev_end))
+    return [(a, b) for a, b in spans if b - a >= min_seconds]
+
+
+def load_pending_series(path):
+    """(epoch_second, pendingRecords) for the engine's SOURCE vertices.
+
+    This is the engine's own view of how far behind it is, and it is the only
+    honest backlog number. Broker-reported consumer-group lag is not a
+    substitute: under Flink it is a checkpoint-commit sawtooth (measured on the
+    20260902_175109 suite it runs 3x to 2148x the true pendingRecords and barely
+    differs between the two bursts), and under NebulaStream the consumer group
+    belongs to the kafka-tcp-bridge rather than to the worker, so it says how
+    far behind the BRIDGE is -- which stays near zero while the queueing happens
+    downstream of it, inside the engine, unmeasured.
+    """
+    if not path or not os.path.exists(path):
+        return []
+    per_time = defaultdict(float)
+    with open(path, newline="") as fh:
+        for row in csv.DictReader(fh):
+            if not str(row.get("vertex_name", "")).startswith("Source"):
+                continue
+            value = row.get("pending_records")
+            if value in (None, "", "NA"):
+                continue
+            t = parse_iso_epoch(row.get("timestamp"))
+            if t is None:
+                continue
+            try:
+                per_time[t] += float(value)
+            except ValueError:
+                continue
+    return sorted(per_time.items())
+
+
+def backlog_by_burst(series, windows, lead_s=15, recovered_at=0.10):
+    """Peak backlog per burst, and how long it took to come down.
+
+    `series` is (epoch_second, backlog) -- from load_pending_series where the
+    engine reports it, otherwise from consumer lag, in which case read the
+    caveat on load_pending_series before quoting the number.
+
+    The peak is taken over the burst PLUS the drain that follows it (up to the
+    next burst), because the backlog keeps growing for a few seconds after the
+    input rate drops -- the drain is part of what the burst cost.
+
+    Recovery is measured against THAT burst's own peak, not the run's. Taking
+    the run maximum instead is a live defect I shipped once by hand: for a query
+    whose second burst is the larger one, burst 1 then reports burst 2's peak,
+    and its recovery is measured against a threshold several times too high, so
+    it looks instant. Only queries whose run maximum happens to fall in burst 1
+    come out right, which is why the error is easy to miss.
+    """
+    if not series or not windows:
+        return []
+    lag = list(series)
+    out = []
+    for i, (start, end) in enumerate(windows):
+        stop = windows[i + 1][0] if i + 1 < len(windows) else lag[-1][0] + 1
+        window = [(t, l) for t, l in lag if start - lead_s <= t < stop]
+        if not window:
+            out.append(None)
+            continue
+        peak_t, peak = max(window, key=lambda x: x[1])
+        after = [(t, l) for t, l in window if t >= end]
+        crossed = next((t for t, l in after if l <= recovered_at * peak), None)
+        out.append({
+            "burst_start_s": start,
+            "burst_end_s": end,
+            "peak": peak,
+            "peak_at_s": peak_t,
+            "recovery_s": (crossed - end) if crossed is not None else None,
+        })
+    return out
+
+
+def steady_state_latency(recv_ms, lat_ms, phases, windows, settle_s=30):
+    """Percentiles over records PRODUCED in a baseline phase, at least
+    `settle_s` after the end of any burst.
+
+    Distinct from the "baseline" row of latency_by_phase, which includes the
+    records offered at baseline rate that queue behind burst backlog. Both are
+    real; this one answers "what does the system do when nothing is happening",
+    the other answers "what did a record offered at baseline rate experience".
+    """
+    if not phases:
+        return None
+    starts = [p[0] for p in phases]
+    import bisect
+
+    ends = [b for _, b in windows]
+    values = []
+    for ms, latency in zip(recv_ms, lat_ms):
+        t = (ms - latency) / 1000.0
+        i = bisect.bisect_right(starts, t) - 1
+        if i < 0:
+            continue
+        t0, t1, label, _ = phases[i]
+        if label != "baseline" or t > t1:
+            continue
+        if any(0 <= t - e < settle_s for e in ends):
+            continue
+        values.append(latency)
+    if not values:
+        return None
+    d = describe(values)
+    d["settle_s"] = settle_s
+    return d
+
+
+def latency_recovery(recv_ms, lat_ms, windows, steady_p95, bin_s=5,
+                     factor=1.5, min_samples=200):
+    """Seconds after each burst end until p95 first returns to `factor` x the
+    steady-state p95, bucketing records by PRODUCTION time.
+
+    First crossing, not "stays below for the rest of the run": the stricter rule
+    trips on a single late noise spike and reports 160s for a curve that has
+    visibly recovered by 35s.
+
+    Bins holding fewer than `min_samples` are skipped rather than reported --
+    for a query emitting under 100k records a 5s bin can hold a handful of
+    samples, and a p95 over those is noise. A query whose bins are all too
+    sparse returns None, which means "not resolvable at this bin width", NOT
+    "recovered instantly".
+    """
+    if not steady_p95 or not windows:
+        return []
+    produced = sorted(((ms - latency) / 1000.0, latency) for ms, latency in zip(recv_ms, lat_ms))
+    times = [t for t, _ in produced]
+    import bisect
+
+    out = []
+    for i, (_, end) in enumerate(windows):
+        stop = windows[i + 1][0] if i + 1 < len(windows) else (times[-1] if times else end)
+        found, curve, sparse = None, [], 0
+        t = end
+        while t < stop:
+            lo = bisect.bisect_left(times, t)
+            hi = bisect.bisect_left(times, t + bin_s)
+            chunk = sorted(latency for _, latency in produced[lo:hi])
+            if len(chunk) >= min_samples:
+                p95 = percentile(chunk, 0.95)
+                curve.append((t - end, p95, len(chunk)))
+                if p95 <= factor * steady_p95 and found is None:
+                    found = t - end
+                    break
+            else:
+                sparse += 1
+            t += bin_s
+        out.append({
+            "burst_end_s": end,
+            "recovery_s": found,
+            "target_p95": factor * steady_p95,
+            "curve": curve,
+            "sparse_bins_skipped": sparse,
+        })
+    return out
+
+
 # ------------------------------------------------------------------ other CSVs
 
 
@@ -444,7 +656,29 @@ def parse_mem(value):
         return None
 
 
-def load_resources(path, prefix="luftdaten-job"):
+# The pod that runs the query engine, per system. Everything else in the
+# namespace -- Kafka, Strimzi, rtracker, and on the NebulaStream side the eight
+# kafka-tcp-bridge replicas -- is harness, not system under test, and summing it
+# in would make the two systems' CPU columns measure different things.
+#
+# NOTE for the NebulaStream side: the bridge is a real cost of that deployment
+# (it is how records reach the worker at all), it is just not the engine. Report
+# it separately rather than folding it into the worker's figure; see
+# --pod-prefix.
+ENGINE_POD_PREFIX = {
+    "flink": "luftdaten-job",
+    "nebulastream": "nebula-worker",
+}
+DEFAULT_POD_PREFIX = "luftdaten-job"
+
+
+def engine_prefix(metadata):
+    """Engine pod prefix for whichever system produced this run."""
+    system = str((metadata or {}).get("system", "")).strip().lower()
+    return ENGINE_POD_PREFIX.get(system, DEFAULT_POD_PREFIX)
+
+
+def load_resources(path, prefix=DEFAULT_POD_PREFIX):
     if not path or not os.path.exists(path):
         return None
     cpu, mem, distinct = [], [], set()
@@ -527,11 +761,11 @@ def scaling_events(timeline_csv):
 # ------------------------------------------------------------------- reporting
 
 
-def analyse_query(query_dir):
-    latency_path = find_latency_log(query_dir)
+def analyse_query(query_dir, pod_prefix=None, latency_path=None, name=None):
+    latency_path = latency_path or find_latency_log(query_dir)
     result = {
         "dir": query_dir,
-        "name": os.path.basename(query_dir.rstrip("/")),
+        "name": name or os.path.basename(query_dir.rstrip("/")),
         "metadata": load_metadata(query_dir),
         "issues": [],
     }
@@ -548,6 +782,12 @@ def analyse_query(query_dir):
     recv, lat, bad = load_latency(latency_path)
     result["file_size_mb"] = os.path.getsize(latency_path) / 1e6
     result["unparseable_lines"] = bad
+    if bad:
+        result["issues"].append(
+            f"{bad} latency line(s) rejected (torn write: latency != recv - datagen, "
+            "or NUL bytes). Percentiles are unaffected at this count; mean and max "
+            "would NOT have been, which is why the lines are dropped rather than clamped."
+        )
     if not lat:
         result["issues"].append("no parseable latency lines")
         return result
@@ -564,7 +804,9 @@ def analyse_query(query_dir):
 
     meta = result["metadata"]
     datagen = meta.get("datagen", {}) if isinstance(meta, dict) else {}
-    data_rate = datagen.get("data_rate_per_period")
+    # A multi-instance run (the 3-worker sensor-split topology) records the
+    # per-instance rate and the total separately; the total is the offered load.
+    data_rate = datagen.get("data_rate_per_period_total") or datagen.get("data_rate_per_period")
     period_ms = datagen.get("period_ms")
     design_mean = (data_rate / (period_ms / 1000.0)) if (data_rate and period_ms) else None
 
@@ -582,6 +824,22 @@ def analyse_query(query_dir):
         phases = classify_phases(samples, design_mean)
         result["phase_seconds"] = summarise_phase_seconds(phases)
         result["latency_by_phase"] = latency_by_phase(recv, lat, phases)
+        windows = burst_windows(phases)
+        result["burst_windows"] = [(a - production_epoch(meta, samples),
+                                    b - production_epoch(meta, samples)) for a, b in windows]
+        pending = load_pending_series(newest(os.path.join(query_dir, "throughput_*.csv")))
+        if pending:
+            result["backlog_source"] = "engine pendingRecords"
+            backlog_series = pending
+        else:
+            result["backlog_source"] = "consumer-group lag (NOT the engine's own backlog)"
+            backlog_series = [(s[0], s[2]) for s in samples if s[2] is not None]
+        result["backlog_by_burst"] = backlog_by_burst(backlog_series, windows)
+        steady = steady_state_latency(recv, lat, phases, windows)
+        result["steady_state"] = steady
+        result["latency_recovery"] = latency_recovery(
+            recv, lat, windows, (steady or {}).get("p95")
+        )
         # Peak = highest 10s-smoothed rate, not the highest adjacent-sample
         # difference (which is dominated by lost polls).
         result["peak_rate"] = max((p[3] for p in phases), default=None)
@@ -592,7 +850,11 @@ def analyse_query(query_dir):
             result["record_shortfall_pct"] = 100.0 * (expected - produced) / expected
 
     result["parallelism"] = load_parallelism(newest(os.path.join(query_dir, "parallelism_*.csv")))
-    result["resources"] = load_resources(newest(os.path.join(query_dir, "resources_*.csv")))
+    prefix = pod_prefix or engine_prefix(meta)
+    result["pod_prefix"] = prefix
+    result["resources"] = load_resources(
+        newest(os.path.join(query_dir, "resources_*.csv")), prefix=prefix
+    )
     result["backpressure"] = load_backpressure(newest(os.path.join(query_dir, "backpressure_*.csv")))
     result["scaling_events"] = scaling_events(timeline)
     if result["backpressure"] is None:
@@ -640,7 +902,7 @@ def print_run(run_dir, queries):
         print(
             f"  autoscaler={first_meta.get('autoscaler_enabled')}  "
             f"entry_parallelism={first_meta.get('configured_parallelism')}  "
-            f"data_rate={dg.get('data_rate_per_period')}/period  "
+            f"data_rate={dg.get('data_rate_per_period_total') or dg.get('data_rate_per_period')}/period  "
             f"period={dg.get('period_ms')}ms  duration={dg.get('duration_seconds')}s  "
             f"git={str(first_meta.get('git_commit'))[:8]}"
         )
@@ -691,6 +953,59 @@ def print_run(run_dir, queries):
                 cells.append(f"{d['p50']:.0f}/{d['p95']:.0f}" if d else "-")
             print(f"  {q['name'][:40]:<40} " + " ".join(f"{c:>18}" for c in cells))
 
+    if any(q.get("steady_state") for q in queries):
+        print()
+        print("STEADY-STATE LATENCY (ms) — baseline-produced records, excluding the first 30s")
+        print("  after each burst end. Narrower than the 'baseline' column above, which also")
+        print("  contains records offered at baseline rate that queued behind burst backlog.")
+        print(f"  {'query':<40} {'n':>12} {'p50':>9} {'p90':>9} {'p95':>9} {'p99':>9} {'max':>10} {'mean':>9}")
+        for q in queries:
+            st = q.get("steady_state")
+            if not st:
+                continue
+            print(
+                f"  {q['name'][:40]:<40} {st['n']:12,d} {fmt(st['p50'], '9.0f')} "
+                f"{fmt(st['p90'], '9.0f')} {fmt(st['p95'], '9.0f')} {fmt(st['p99'], '9.0f')} "
+                f"{fmt(st['max'], '10.0f')} {fmt(st['mean'], '9.0f')}"
+            )
+
+    if any(q.get("backlog_by_burst") for q in queries):
+        print()
+        sources = {q.get("backlog_source") for q in queries if q.get("backlog_by_burst")}
+        print(f"BACKLOG AND RECOVERY, PER BURST — source: {', '.join(sorted(s for s in sources if s))}")
+        print("  Peak backlog over each burst plus its drain, then seconds until it falls to 10%")
+        print("  of THAT burst's own peak.")
+        if any(s and s.startswith("consumer-group lag") for s in sources):
+            print("  !! This run has no engine-reported pendingRecords, so the figure is broker")
+            print("     consumer-group lag. Under Flink that is a checkpoint-commit sawtooth; under")
+            print("     NebulaStream the group belongs to the kafka-tcp-bridge, so it measures how far")
+            print("     behind the BRIDGE is, not the engine. Do NOT compare it with a pendingRecords")
+            print("     column from another run -- the two count different things.")
+        print("  Latency recovery: seconds until p95 of newly produced records returns to 1.5x")
+        print("  the steady-state p95 above (5s bins; 'n/r' = every bin too sparse to resolve).")
+        header = f"  {'query':<40}"
+        for i in range(max(len(q.get("backlog_by_burst") or []) for q in queries)):
+            header += f" {'burst ' + str(i + 1) + ' peak':>16} {'lag rec':>8} {'lat rec':>8}"
+        print(header)
+        for q in queries:
+            bursts = q.get("backlog_by_burst") or []
+            recov = q.get("latency_recovery") or []
+            row = f"  {q['name'][:40]:<40}"
+            for i, b in enumerate(bursts):
+                if not b:
+                    row += f" {'-':>16} {'-':>8} {'-':>8}"
+                    continue
+                lag_r = f"{b['recovery_s']:.0f}s" if b["recovery_s"] is not None else "none"
+                lat = recov[i] if i < len(recov) else None
+                if lat is None:
+                    lat_r = "-"
+                elif lat["recovery_s"] is not None:
+                    lat_r = f"{lat['recovery_s']:.0f}s"
+                else:
+                    lat_r = "n/r" if lat["sparse_bins_skipped"] and not lat["curve"] else "none"
+                row += f" {b['peak']:>16,.0f} {lag_r:>8} {lat_r:>8}"
+            print(row)
+
     print()
     print("INPUT LOAD (from Kafka log_end_offset — unaffected by the commit sawtooth)")
     print(f"  {'query':<40} {'produced':>12} {'design mean/s':>14} {'peak/s':>10} {'peak/mean':>10} {'burst s':>8} {'idle s':>8}")
@@ -706,8 +1021,12 @@ def print_run(run_dir, queries):
         )
 
     print()
+    prefix = next((q.get("pod_prefix") for q in queries if q.get("pod_prefix")), DEFAULT_POD_PREFIX)
     print("ELASTICITY / RESOURCES")
-    print(f"  {'query':<40} {'job ids':>8} {'downtime_s':>11} {'TM cpu mean/peak m':>20} {'sink p=1':>9}")
+    print(f"  engine pods matched by prefix '{prefix}*'; everything else in the namespace "
+          "(Kafka, rtracker,")
+    print("  and on NebulaStream the kafka-tcp-bridge replicas) is harness and is excluded.")
+    print(f"  {'query':<40} {'job ids':>8} {'downtime_s':>11} {'engine cpu mean/peak m':>24} {'sink p=1':>9}")
     for q in queries:
         par, res = q.get("parallelism"), q.get("resources")
         if not par and not res:
@@ -715,7 +1034,7 @@ def print_run(run_dir, queries):
         cpu = f"{res['cpu_mean_m']:.0f}/{res['cpu_peak_m']:.0f}" if res else "-"
         print(
             f"  {q['name'][:40]:<40} {(par or {}).get('distinct_job_ids', '-'):>8} "
-            f"{fmt((par or {}).get('downtime_total_s'), '11.0f')} {cpu:>20} "
+            f"{fmt((par or {}).get('downtime_total_s'), '11.0f')} {cpu:>24} "
             f"{str((par or {}).get('sink_pinned_at_1', '-')):>9}"
         )
     if any(q.get("resources") for q in queries):
@@ -788,6 +1107,15 @@ def main():
     ap.add_argument("run_dirs", nargs="+", help="benchmark_results/<run_dir> (one or more)")
     ap.add_argument("--compare", action="store_true", help="also print a side-by-side comparison table")
     ap.add_argument("--json", help="write the full analysis to this JSON file")
+    ap.add_argument(
+        "--pod-prefix",
+        default=None,
+        help="pod-name prefix for the engine in the resource table. Defaults to "
+        "the engine of whichever system run_metadata names ("
+        + ", ".join(f"{k} -> {v}" for k, v in ENGINE_POD_PREFIX.items())
+        + "). Override to measure something else, e.g. --pod-prefix kafka-tcp-bridge "
+        "to size the NebulaStream ingestion bridge separately from the worker.",
+    )
     args = ap.parse_args()
 
     runs = []
@@ -805,7 +1133,29 @@ def main():
             and not os.path.islink(p)
             and os.path.basename(p) not in ("run_metadata", "config_snapshot")
         )
-        queries = [analyse_query(q) for q in query_dirs]
+        if query_dirs:
+            queries = [analyse_query(q, pod_prefix=args.pod_prefix) for q in query_dirs]
+        else:
+            # Multi-query layout: ONE deployment served every query at once, so
+            # there is one run directory with one timeline, one resource series
+            # and one latency log per query (latency_output_q3.log.gz).
+            # Everything except latency is genuinely shared here -- unlike the
+            # sequential suites, where each query got its own run -- so the
+            # per-query rows repeat the same load and CPU by construction.
+            logs = sorted(glob.glob(os.path.join(run_dir, "latency_output_*.log*")))
+            queries = [
+                analyse_query(
+                    run_dir,
+                    pod_prefix=args.pod_prefix,
+                    latency_path=log,
+                    name=os.path.basename(log)[len("latency_output_"):].split(".")[0],
+                )
+                for log in logs
+            ]
+            if logs:
+                print(f"note: {os.path.basename(run_dir.rstrip('/'))} is a multi-query run "
+                      f"({len(logs)} queries on one deployment); load, phases and CPU are "
+                      "shared, not measured per query", file=sys.stderr)
         runs.append((run_dir, queries))
         print_run(run_dir, queries)
 
