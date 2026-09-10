@@ -24,8 +24,10 @@ reader is being asked to tell apart, and it must mean the same thing in all
 five panels. So the second dimension moves to marker and dash:
 
     colour  = query          (Q4, Q5, ... in the order given on the command line)
-    marker  = vertex or pod role  (source o, window s, sink ^ / JobManager,
-              TaskManager)
+    marker  = vertex or pod role. Vertices are fixed (source o, window s,
+              sink ^); pod roles are assigned from whichever roles the run
+              contains, since a NebulaStream run has Nebula worker/coordinator
+              where a Flink run has TaskManager/JobManager.
     dash    = the metric pair within a panel (busy dashed vs backpressured
               solid; p95 dashed vs p50 solid) -- the same convention the
               per-query figures use, so the two figure types stay readable
@@ -70,6 +72,7 @@ from plot_benchmark_timeline import (  # noqa: E402
     INK_MUTED,
     IDLE_BAND,
     ROLE_CPU_REQUEST_M,
+    ROLE_ORDER,
     SERIES,
     VERTEX_ROLES,
     find_latency_path,
@@ -92,8 +95,11 @@ from plot_benchmark_timeline import (  # noqa: E402
 # Marker per role, shared by the vertex panels and the pod panel. A role keeps
 # its marker in every panel of every figure this script draws.
 VERTEX_MARKER = {"source": "o", "window": "s", "sink": "^"}
-POD_MARKER = {"JobManager": "o", "TaskManager": "s"}
-POD_ROLES = ["JobManager", "TaskManager"]
+# Pod roles are whatever the run actually contains, in a stable order -- a
+# NebulaStream run has "Nebula worker"/"Nebula coordinator" where a Flink run
+# has TaskManager/JobManager, and hardcoding the Flink pair drew an empty CPU
+# panel for every NebulaStream suite.
+POD_MARKER_CYCLE = ["s", "o", "^", "D", "v"]
 
 PANELS = ["input", "backlog", "backpressure", "cpu", "latency"]
 
@@ -227,8 +233,15 @@ def main():
     if not active:
         sys.exit("error: none of the requested panels has any data")
 
+    # Latency is the panel the figure exists for, and on a log axis it gets
+    # stretched by whatever single outlier the run contains -- for the windowed
+    # queries, the end-of-stream flush an hour of event time after the last
+    # input. Giving it extra height keeps the body of the curve legible instead
+    # of squashed against the bottom by an outlier in the drain.
+    weights = [1.6 if name == "latency" else 1.0 for name in active]
     fig, axes = plt.subplots(
-        len(active), 1, figsize=(13, 2.6 * len(active)), sharex=True, facecolor="white"
+        len(active), 1, figsize=(13, 2.6 * sum(weights)), sharex=True,
+        facecolor="white", gridspec_kw={"height_ratios": weights},
     )
     if len(active) == 1:
         axes = [axes]
@@ -362,26 +375,35 @@ def main():
         ax = ax_by["cpu"]
         decorate(ax)
         top = 0.0
+        present = [r for r in ROLE_ORDER if any(
+            not q.res.empty and (q.res["role"] == r).any() for q in queries)]
+        present += sorted({r for q in queries if not q.res.empty
+                           for r in q.res["role"].unique()} - set(present))
+        pod_marker = {r: POD_MARKER_CYCLE[i % len(POD_MARKER_CYCLE)]
+                      for i, r in enumerate(present)}
+        # The engine pod is the one worth a solid line; everything else is
+        # support and gets a dashed one.
+        engine = present[-1] if present else None
         for q in queries:
             if q.res.empty:
                 continue
-            for role in POD_ROLES:
+            for role in present:
                 g = q.res[q.res["role"] == role]
                 if g.empty:
                     continue
                 g = g.groupby("ts", as_index=False)["cpu_m"].sum()
                 top = max(top, float(g["cpu_m"].max()))
-                plot_line(ax, q.secs(g["ts"]), g["cpu_m"], q.colour, POD_MARKER[role], q.offset,
-                          dashed=(role == "JobManager"), label=f"{q.label} — {role}",
+                plot_line(ax, q.secs(g["ts"]), g["cpu_m"], q.colour, pod_marker[role], q.offset,
+                          dashed=(role != engine), label=f"{q.label} — {role}",
                           every=6, linewidth=1.7)
         drawn = []
-        for role in POD_ROLES:
+        for role in present:
             req = ROLE_CPU_REQUEST_M.get(role)
             if req and any(not q.res.empty and (q.res["role"] == role).any() for q in queries):
                 ax.axhline(req, color=INK_MUTED, linestyle="--", linewidth=1.1,
                            label=f"{role} request ({req:,.0f}m)")
                 drawn.append(req)
-        rows = math.ceil((2 * len(queries) + len(drawn)) / 2)
+        rows = math.ceil((len(present) * len(queries) + len(drawn)) / 2)
         ax.set_ylim(0, max([top] + drawn or [1.0]) * (1.12 + 0.10 * rows))
         style_axis(ax, "millicores",
                    "CPU per pod role — metrics-server refreshes ~every 50s, so this is a ~50s average")
