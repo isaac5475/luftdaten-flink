@@ -109,6 +109,9 @@ AUTOSCALER=$(awk -F'"' '/job.autoscaler.enabled:/ {print $2; exit}' "$FLINK_DEPL
 PARTITIONS=$(awk '/partitions:/ {print $2; exit}' k8s/topic.yaml)
 AS_LABEL=$([ "$AUTOSCALER" = "true" ] && echo "autoscaler_on" || echo "autoscaler_off")
 if [ "$CONCURRENT" = true ]; then
+    # Must match run.sh --multiquery, which reads the same file.
+    DATAGEN_CONFIG_YAML="$SCRIPT_DIR/k8s/multiquery/DatagenConfig.yaml"
+    DATA_RATE=$(dg data_rate); PERIOD_MS=$(dg period); DURATION=$(dg duration)
     # The session cluster carries its own autoscaler setting (off: its jobs are
     # not FlinkSessionJob CRs, which is all the operator's autoscaler acts on).
     AUTOSCALER=$(awk -F'"' '/job.autoscaler.enabled:/ {print $2; exit}' "$SCRIPT_DIR/k8s/multiquery/FlinkSessionCluster.yaml")

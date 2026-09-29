@@ -135,6 +135,9 @@ MQ_SLUGS=()
 MQ_CLASSES=()
 if [ "$MULTI" = true ]; then
     FLINK_DEPLOYMENT_YAML="k8s/multiquery/FlinkSessionCluster.yaml"
+    # The NebulaStream multi-query suite's load, not k8s/DatagenConfig.yaml's
+    # one-cycle ceiling experiment -- see the header of that file.
+    DATAGEN_CONFIG_YAML="k8s/multiquery/DatagenConfig.yaml"
     FLINK_NAME="luftdaten-job-session"
     FLINK_METRICS_REST_SERVICE="${FLINK_NAME}-rest"
     MQ_ALL=(
@@ -375,7 +378,7 @@ fi
 echo "Deploying infrastructure..."
 kubectl delete configmap/rtracker-config --ignore-not-found
 kubectl delete configmap/datagen-config --ignore-not-found
-kubectl apply -f k8s/DatagenConfig.yaml
+kubectl apply -f "$DATAGEN_CONFIG_YAML"
 kubectl apply -f k8s/RTrackerConfig.yaml
 # Idempotent; only actually needed on a freshly (re)created cluster, but
 # --plot-pattern-out depends on it existing, so it is applied unconditionally

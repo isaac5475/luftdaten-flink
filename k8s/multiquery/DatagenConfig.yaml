@@ -1,0 +1,131 @@
+# Datagen schedule for concurrent multi-query runs (run.sh --multiquery).
+#
+# Identical to k8s/DatagenConfig.yaml except for the config.kafka.yaml
+# schedule, which here matches what NebulaStreamBenchmarking's multi-query suite
+# was measured with (benchmark_results/multiquery_q1_q2_q3_q4_q5_20260906_002905,
+# config_snapshot/NebulaDatagenConfig.yaml): 15,132,506 records per 300s period,
+# 600s = two burst cycles, fraction 0.7 / distribution 0.3, chunk_size 1900000.
+# k8s/DatagenConfig.yaml itself carries the doubled one-cycle load of 27d1b8a
+# (the parallelism-ceiling experiment), which is a Flink-only experiment and
+# would make a Flink concurrent run incomparable with the NebulaStream one.
+# Same ConfigMap name, so k8s/DatagenJob.yaml mounts it unchanged.
+apiVersion: v1
+data:
+  config.kafka.yaml: |
+    data_rate: 15132506   ## 1/2 size of dataset for 2021/22 -- as NebulaStream multi-query
+    period: 300000  ## 1/2 of duration (5 mins): two burst cycles
+    chunk_size: 1900000
+
+    pattern:
+        - type: burst
+        - fraction: 0.7
+        - distribution: 0.3
+
+    data_source:
+      type: "csv"
+      file: "data/data.csv"
+      #type: "image_folder"
+      #file: "/app/data/img"
+      #encoding: "base64"
+
+    duration: 600 ##  10 mins
+    host: "0.0.0.0"
+    ports:
+      - 9090
+
+    mqtt:
+      enabled: false
+      host: "mosquitto"
+      port: 1883
+      topic: "bid"
+
+    kafka:
+      enabled: true
+      brokers: "my-cluster-kafka-bootstrap.kafka.svc:9092"
+      topic: "bid"
+      properties:
+        compression.type: "lz4"
+        linger.ms: "5"
+        batch.size: "1048576"
+        acks: "1"
+        queue.buffering.max.messages: "5000000"
+        queue.buffering.max.kbytes: "2097152"
+
+    zipf:
+      period_ms: 1000
+      s: 1.4
+      stochastic: true
+
+  config.mqtt.yaml: |
+    data_rate: 1
+    period: 1000
+    chunk_size: 1000
+
+    pattern:
+      - type: burst
+      - fraction: 0.5
+      - distribution: 0.5
+
+    data_source:
+      type: "image_folder"
+      file: "/app/data/img"
+      encoding: "base64"
+
+    duration: 600
+    host: "0.0.0.0"
+    ports:
+      - 8080
+      - 8081
+      - 8082
+
+    mqtt:
+      enabled: true
+      host: "mosquitto"
+      port: 1883
+      topic: "bid"
+
+    zipf:
+      period_ms: 1000
+      s: 1.4
+      stochastic: true
+  config.yaml: |
+    data_rate: 15132506   ## 1/2 size of dataset for 2021/22
+    period: 300000  ## 1/2 of duration (5 mins)
+    chunk_size: 1900000
+
+    pattern:
+      - type: burst
+      - fraction: 0.7
+      - distribution: 0.3
+
+    data_source:
+      type: "csv"
+      file: "data/data.csv"
+      #type: "image_folder"
+      #file: "/app/data/img"
+      #encoding: "base64"
+
+    duration: 600 ##  10 mins
+    host: "0.0.0.0"
+    ports:
+      - 9090
+      
+    mqtt:
+      enabled: false
+      host: "mosquitto"
+      port: 1883
+      topic: "bid"
+
+      kafka:
+        enabled: true
+        brokers: "localhost:9092"
+        topic: "bid"
+
+    zipf:
+      period_ms: 1000
+      s: 1.4
+      stochastic: true
+kind: ConfigMap
+metadata:
+  name: datagen-config
+  namespace: default
