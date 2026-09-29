@@ -48,14 +48,40 @@ public final class BenchmarkKafkaSource {
     /** Fixed group id: survives autoscaler restarts, so offsets are not lost. */
     public static final String GROUP_ID = "luftdaten-benchmark";
 
+    /** Position of the optional group-id argument in every query's args. */
+    private static final int GROUP_ID_ARG = 4;
+
     private BenchmarkKafkaSource() {
     }
 
+    /**
+     * Group id for this job: the optional 5th program argument, else {@link #GROUP_ID}.
+     *
+     * <p>Concurrent multi-query runs (run.sh --multiquery) submit all five queries into
+     * one session cluster at once. Sharing one group id there would make Kafka treat
+     * them as members of ONE consumer group, splitting the topic's partitions between
+     * them, so each query would silently see only a fraction of the stream. Each job
+     * therefore gets its own group and reads the full topic independently -- the
+     * same N-fold read the NebulaStream side does with one bridge set per query.
+     * It has to be a program argument, not an environment variable: in session
+     * mode every job shares the same TaskManager pods and thus the same environment.
+     */
+    public static String groupId(String[] args) {
+        if (args.length > GROUP_ID_ARG && !args[GROUP_ID_ARG].isEmpty()) {
+            return args[GROUP_ID_ARG];
+        }
+        return GROUP_ID;
+    }
+
     public static KafkaSource<String> create(String bootstrapServers, String topic) {
+        return create(bootstrapServers, topic, GROUP_ID);
+    }
+
+    public static KafkaSource<String> create(String bootstrapServers, String topic, String groupId) {
         return KafkaSource.<String>builder()
                 .setBootstrapServers(bootstrapServers)
                 .setTopics(topic)
-                .setGroupId(GROUP_ID)
+                .setGroupId(groupId)
                 .setStartingOffsets(startingOffsets())
                 .setValueOnlyDeserializer(new SimpleStringSchema())
                 .build();

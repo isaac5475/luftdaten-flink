@@ -7,7 +7,13 @@
 #
 # Usage:
 #   ./run_all_queries.sh [--sleep SECONDS] [--skip-build] [--config-name TAG]
-#                        [--isolate] [--queries Q1,Q3] [--allow-dirty]
+#                        [--isolate] [--queries Q1,Q3] [--allow-dirty] [--concurrent]
+#
+# --concurrent runs the selected queries AT ONCE instead of one after another:
+# one `run.sh --multiquery` into a flat results directory (latency_output_qN.log
+# per query, everything else shared), five jobs sharing one session cluster's
+# TaskManager pool. See k8s/multiquery/FlinkSessionCluster.yaml. With
+# --concurrent, --queries takes the short form (Q1,Q3).
 #
 # Examples:
 #   # Full suite at the configured datagen duration + drain
@@ -18,6 +24,9 @@
 #
 #   # Flink-only measurement: scale the NebulaStream pods to zero for the suite
 #   ./run_all_queries.sh --isolate --config-name "half_15m1_autoscaler_on"
+#
+#   # All five queries concurrently on one shared pool, NebulaStream scaled to 0
+#   ./run_all_queries.sh --concurrent --isolate
 #
 # What changed and why (the previous version's costs, measured on the
 # 2026-07-29 suite: 4114s wall clock for 3300s of observation window):
@@ -49,6 +58,7 @@ CUSTOM_SLEEP=""
 SKIP_BUILD=false
 ISOLATE=false
 ALLOW_DIRTY=false
+CONCURRENT=false
 CONFIG_NAME=""
 QUERY_FILTER=""
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
@@ -61,9 +71,10 @@ while [[ $# -gt 0 ]]; do
         --isolate)      ISOLATE=true; shift ;;
         --queries)      QUERY_FILTER="$2"; shift 2 ;;
         --allow-dirty)  ALLOW_DIRTY=true; shift ;;
+        --concurrent)   CONCURRENT=true; shift ;;
         *)
             echo "Unknown option: $1"
-            echo "Usage: ./run_all_queries.sh [--sleep SECONDS] [--skip-build] [--config-name TAG] [--isolate] [--queries Q1,Q3] [--allow-dirty]"
+            echo "Usage: ./run_all_queries.sh [--sleep SECONDS] [--skip-build] [--config-name TAG] [--isolate] [--queries Q1,Q3] [--allow-dirty] [--concurrent]"
             exit 1 ;;
     esac
 done
@@ -97,6 +108,12 @@ DURATION=$(dg duration)
 AUTOSCALER=$(awk -F'"' '/job.autoscaler.enabled:/ {print $2; exit}' "$FLINK_DEPLOYMENT_YAML")
 PARTITIONS=$(awk '/partitions:/ {print $2; exit}' k8s/topic.yaml)
 AS_LABEL=$([ "$AUTOSCALER" = "true" ] && echo "autoscaler_on" || echo "autoscaler_off")
+if [ "$CONCURRENT" = true ]; then
+    # The session cluster carries its own autoscaler setting (off: its jobs are
+    # not FlinkSessionJob CRs, which is all the operator's autoscaler acts on).
+    AUTOSCALER=$(awk -F'"' '/job.autoscaler.enabled:/ {print $2; exit}' "$SCRIPT_DIR/k8s/multiquery/FlinkSessionCluster.yaml")
+    AS_LABEL="multiquery_$([ "$AUTOSCALER" = "true" ] && echo "autoscaler_on" || echo "autoscaler_off")"
+fi
 
 if [ -z "$CONFIG_NAME" ]; then
     RATE_LABEL=$(awk -v r="$DATA_RATE" 'BEGIN{printf "%.2fm", r/1000000}')
@@ -159,19 +176,32 @@ echo ""
 NS_RESTORE=()
 if [ "$ISOLATE" = true ]; then
     echo "Scaling NebulaStream-side workloads to zero for this suite..."
-    for res in deployment/nebula-worker deployment/nebula-cli deployment/rtracker-nebula; do
-        if kubectl get "$res" >/dev/null 2>&1; then
-            REPLICAS=$(kubectl get "$res" -o jsonpath='{.spec.replicas}')
-            NS_RESTORE+=("$res=$REPLICAS")
-            kubectl scale "$res" --replicas=0
-        fi
-    done
-    if kubectl get statefulset kafka-tcp-bridge -n kafka >/dev/null 2>&1; then
-        REPLICAS=$(kubectl get statefulset kafka-tcp-bridge -n kafka -o jsonpath='{.spec.replicas}')
-        NS_RESTORE+=("statefulset/kafka-tcp-bridge:kafka=$REPLICAS")
-        kubectl scale statefulset kafka-tcp-bridge -n kafka --replicas=0
-    fi
+    # By name pattern, not a fixed list: the NebulaStream harness keeps adding
+    # workloads (nebula-worker-1..3 for the distributed topology, one
+    # rtracker-nebula-qN and one kafka-tcp-bridge-qN set per query for its
+    # multi-query suite -- 45 pods), and a fixed list silently left every new
+    # one running during an "isolated" Flink run.
+    while read -r res replicas; do
+        [ -n "$res" ] && [ "${replicas:-0}" -gt 0 ] || continue
+        NS_RESTORE+=("$res=$replicas")
+        kubectl scale "$res" --replicas=0
+    done < <(kubectl get deployment -o jsonpath='{range .items[*]}deployment/{.metadata.name} {.spec.replicas}{"\n"}{end}' \
+                 | grep -E '^deployment/(nebula-|rtracker-nebula)')
+    while read -r res replicas; do
+        [ -n "$res" ] && [ "${replicas:-0}" -gt 0 ] || continue
+        NS_RESTORE+=("$res:kafka=$replicas")
+        kubectl scale "$res" -n kafka --replicas=0
+    done < <(kubectl get statefulset -n kafka -o jsonpath='{range .items[*]}statefulset/{.metadata.name} {.spec.replicas}{"\n"}{end}' \
+                 | grep -E '^statefulset/kafka-tcp-bridge')
     echo "  will restore: ${NS_RESTORE[*]:-nothing}"
+    # Scaling to 0 returns before the pods are gone; a terminating 16-CPU
+    # worker still competes for the node at the start of the first query.
+    for _ in $(seq 1 60); do
+        LEFT=$(kubectl get pods -A --no-headers 2>/dev/null | grep -cE "nebula|kafka-tcp-bridge" || true)
+        [ "${LEFT:-0}" -eq 0 ] && break
+        sleep 2
+    done
+    echo "  NebulaStream-side pods still present: ${LEFT:-?}"
 fi
 
 restore_isolation() {
@@ -197,6 +227,41 @@ FIRST_JOB=true
 SUITE_START=$(date +%s)
 declare -a SUMMARY_LINES
 
+if [ "$CONCURRENT" = true ]; then
+    # --- one concurrent run of every selected query --------------------------
+    MQ_LIST=$(for entry in "${JOBS[@]}"; do n="${entry##*:}"; echo "${n:0:2}"; done | paste -sd, -)
+    echo "------------------------------------------------------------"
+    echo "[$(date +'%H:%M:%S')] Concurrent run: $MQ_LIST"
+    echo "------------------------------------------------------------"
+    RUN_ARGS=(--multiquery --queries "$MQ_LIST" --run-dir "$RESULTS_DIR" --plot-pattern-out "$RESULTS_DIR/burst_pattern.png")
+    [ "$SKIP_BUILD" = true ] && RUN_ARGS+=(--skip-build)
+    QUERY_START=$(date +%s)
+    RUN_OK=true
+    if [ -n "$CUSTOM_SLEEP" ]; then
+        SLEEP_SECONDS="$CUSTOM_SLEEP" "$SCRIPT_DIR/run.sh" "${RUN_ARGS[@]}" || RUN_OK=false
+    else
+        env -u SLEEP_SECONDS "$SCRIPT_DIR/run.sh" "${RUN_ARGS[@]}" || RUN_OK=false
+    fi
+    QUERY_SECONDS=$(( $(date +%s) - QUERY_START ))
+    [ "$RUN_OK" = true ] || SUMMARY_LINES+=("concurrent run FAILED after ${QUERY_SECONDS}s")
+
+    # Completion gate per query, as in the sequential loop below.
+    for slug in ${MQ_LIST//,/ }; do
+        sl="${slug,,}"
+        LATENCY_LOG="$RESULTS_DIR/latency_output_${sl}.log"
+        if [ ! -s "$LATENCY_LOG" ]; then
+            echo "!! $sl produced no latency data."
+            touch "$RESULTS_DIR/INCOMPLETE_${sl}"
+            SUMMARY_LINES+=("$sl INCOMPLETE (no latency data)")
+            continue
+        fi
+        LINES=$(wc -l < "$LATENCY_LOG")
+        SPAN=$(awk -F',' 'NR==1{f=$NF} {l=$NF} END{printf "%.0f", (l-f)/1000}' "$LATENCY_LOG")
+        command -v gzip >/dev/null 2>&1 && gzip -f "$LATENCY_LOG"
+        SUMMARY_LINES+=("$sl ok lines=${LINES} data_span=${SPAN}s (concurrent, cycle ${QUERY_SECONDS}s)")
+        echo "✓ $sl: ${LINES} latency rows spanning ${SPAN}s"
+    done
+else
 for entry in "${JOBS[@]}"; do
     ENTRY_CLASS="${entry%%:*}"
     QUERY_NAME="${entry##*:}"
@@ -275,6 +340,7 @@ for entry in "${JOBS[@]}"; do
     echo "✓ $QUERY_NAME: ${LINES} latency rows spanning ${SPAN}s, cycle ${QUERY_SECONDS}s"
     QUERY_NUM=$((QUERY_NUM + 1))
 done
+fi
 
 SUITE_SECONDS=$(( $(date +%s) - SUITE_START ))
 
@@ -292,6 +358,7 @@ MANIFEST="$RESULTS_DIR/SUITE_MANIFEST.md"
     echo "- datagen: data_rate=$DATA_RATE per ${PERIOD_MS}ms period, duration=${DURATION}s"
     echo "- kafka partitions: $PARTITIONS"
     echo "- NebulaStream isolated: $ISOLATE"
+    echo "- mode: $([ "$CONCURRENT" = true ] && echo "concurrent (one session cluster, k8s/multiquery/FlinkSessionCluster.yaml)" || echo sequential)"
     echo "- host: $(hostname)"
     [ -s "$RESULTS_DIR/burst_pattern.png" ] && echo "- burst pattern: burst_pattern.png (same load pattern for every query above)"
     echo

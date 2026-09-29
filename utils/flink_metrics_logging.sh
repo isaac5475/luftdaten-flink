@@ -38,6 +38,10 @@
 #   FLINK_METRICS_EXEC_TIMEOUT   seconds before a single REST call is given up on (default 3)
 #   FLINK_METRICS_REST_SERVICE   Flink REST Service name (default "luftdaten-job-rest")
 #   FLINK_METRICS_LOCAL_PORT     local port for the tunnel (default 18081)
+#   FLINK_METRICS_POLL_BUDGET    seconds one whole poll may take (default 8x the
+#                                per-call timeout); run.sh --multiquery scales it
+#                                by the job count, since one poll covers every job
+#                                and a poll cut short writes no rows at all
 #   BENCHMARK_TIMELINE_DIR       output directory (default "benchmark_timeline")
 
 start_flink_metrics_logging() {
@@ -87,7 +91,7 @@ start_flink_metrics_logging() {
                 sleep 1.5
             fi
 
-            timeout -k 2 $((exec_timeout * 8)) python3 "$poller" \
+            timeout -k 2 "${FLINK_METRICS_POLL_BUDGET:-$((exec_timeout * 8))}" python3 "$poller" \
                 --base-url "http://localhost:${local_port}" \
                 --parallelism "$PARALLELISM_OUTPUT" \
                 --backpressure "$BACKPRESSURE_OUTPUT" \

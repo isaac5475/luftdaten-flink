@@ -98,7 +98,11 @@ def resolve_pending_metric(base_url, job_id, vid, timeout, cache_path):
         except (json.JSONDecodeError, OSError):
             cache = {}
 
-    entry = cache.get(vid)
+    # Keyed by job AND vertex: vertex ids are hashes of the stream topology, so
+    # two jobs with the same source chain (all of Q1-Q5 in a multi-query run)
+    # can share one, and a job-less key would hand one job the other's ids.
+    key = f"{job_id}/{vid}"
+    entry = cache.get(key)
     now = datetime.datetime.now(datetime.timezone.utc).timestamp()
     if isinstance(entry, dict):
         if entry.get("ids"):
@@ -108,7 +112,7 @@ def resolve_pending_metric(base_url, job_id, vid, timeout, cache_path):
 
     ids = get_json(base_url, f"/jobs/{job_id}/vertices/{vid}/metrics", timeout) or []
     matches = [m.get("id") for m in ids if "pendingrecords" in str(m.get("id", "")).lower()]
-    cache[vid] = {"ids": matches, "checked_at": now}
+    cache[key] = {"ids": matches, "checked_at": now}
     if cache_path:
         try:
             with open(cache_path, "w") as fh:
@@ -167,16 +171,18 @@ def main():
     par_rows, bp_rows, tp_rows, cp_rows = [], [], [], []
     cache_path = os.path.join(os.path.dirname(os.path.abspath(args.parallelism)), ".pending_metric_ids.json")
 
+    # Every RUNNING job, not just the first: a concurrent multi-query run
+    # (run.sh --multiquery) has five jobs in one session cluster, and the rows
+    # are already keyed by job_id. A single-job run has exactly one, so its
+    # output is unchanged.
     jobs = get_json(args.base_url, "/jobs", args.timeout)
-    job_id = ""
+    job_ids = []
     if jobs:
-        running = [j["id"] for j in jobs.get("jobs", []) if j.get("status") == "RUNNING"]
-        if running:
-            job_id = running[0]
-        elif jobs.get("jobs"):
-            job_id = jobs["jobs"][0]["id"]
+        job_ids = [j["id"] for j in jobs.get("jobs", []) if j.get("status") == "RUNNING"]
+        if not job_ids and jobs.get("jobs"):
+            job_ids = [jobs["jobs"][0]["id"]]
 
-    if not job_id:
+    if not job_ids:
         par_rows.append(f"{ts},NA,NA,NA,NA,NA")
         bp_rows.append(f"{ts},NA,NA,NA,NA,NA,NA")
         tp_rows.append(f"{ts},NA,NA,NA,NA,NA,NA")
@@ -184,6 +190,14 @@ def main():
         write(args, par_rows, bp_rows, tp_rows, cp_rows)
         return 3
 
+    for job_id in job_ids:
+        poll_job(args, ts, job_id, cache_path, par_rows, bp_rows, tp_rows, cp_rows)
+
+    write(args, par_rows, bp_rows, tp_rows, cp_rows)
+    return 0
+
+
+def poll_job(args, ts, job_id, cache_path, par_rows, bp_rows, tp_rows, cp_rows):
     detail = get_json(args.base_url, f"/jobs/{job_id}", args.timeout)
     vertices = (detail or {}).get("vertices", []) or []
 
@@ -224,9 +238,6 @@ def main():
         f"{na(counts.get('in_progress'))},{na(latest.get('duration'))},"
         f"{na(latest.get('state_size'))}"
     )
-
-    write(args, par_rows, bp_rows, tp_rows, cp_rows)
-    return 0
 
 
 def write(args, par_rows, bp_rows, tp_rows, cp_rows):

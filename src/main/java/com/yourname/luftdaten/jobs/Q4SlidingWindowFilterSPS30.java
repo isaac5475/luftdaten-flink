@@ -38,7 +38,7 @@ public class Q4SlidingWindowFilterSPS30 {
         // Offsets/group/deserializer live in BenchmarkKafkaSource so all five
         // queries read the stream identically; see that class for why
         // committedOffsets (not earliest) is required for autoscaler runs.
-        KafkaSource<String> source = BenchmarkKafkaSource.create(bootstrapServers, topic);
+        KafkaSource<String> source = BenchmarkKafkaSource.create(bootstrapServers, topic, BenchmarkKafkaSource.groupId(args));
         DataStream<String> stream = env.fromSource(source, WatermarkStrategy.noWatermarks(), "Kafka source");
         DataStream<SPS30Reading> correctReadings = stream.map(SPS30Parser::parseReading).filter(reading -> reading.getSensor_id() != null && reading.getN05() != null);
         DataStream<SPS30Reading> withTimestamps = correctReadings.assignTimestampsAndWatermarks(WatermarkStrategy.<SPS30Reading>forBoundedOutOfOrderness(Duration.ofSeconds(5)).withTimestampAssigner((reading, timestamp) -> reading.getTimestamp()).withIdleness(Duration.ofSeconds(10)));

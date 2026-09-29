@@ -1,0 +1,90 @@
+apiVersion: flink.apache.org/v1beta1
+kind: FlinkDeployment
+# Shared session cluster for a concurrent multi-query run (run.sh --multiquery):
+# Q1-Q5 are submitted into it as five independent jobs that compete for one
+# fixed TaskManager pool -- the Flink analog of NebulaStream's multi-query
+# suite, where one nebula-worker serves all five queries at once. No spec.job:
+# a FlinkDeployment without one is a session cluster.
+#
+# Why the jobs are submitted with `flink run` inside the JobManager pod instead
+# of as FlinkSessionJob CRs: the operator fetches a FlinkSessionJob's jarURI
+# itself, restricted to https and rejecting site-local hosts, so the jar that
+# already sits in this image (local://) cannot be referenced without
+# reconfiguring the shared operator. The consequence is that the operator's
+# autoscaler, which only acts on FlinkSessionJob CRs, cannot drive these jobs;
+# this cluster is for autoscaler-off runs.
+#
+# Named luftdaten-job-session so its pods start with "luftdaten-job", the
+# engine pod prefix analyze_all_results.py measures CPU/memory by for Flink.
+metadata:
+  name: luftdaten-job-session
+spec:
+  image: luftdaten-flink:local
+
+  flinkVersion: v1_19
+
+  serviceAccount: flink
+
+  # Same JobManager and per-TaskManager shape as the sequential suite
+  # (k8s/FlinkDeployment.yaml), so the only thing that differs between the two
+  # modes is how many queries share the pool.
+  jobManager:
+    resource:
+      memory: "1024m"
+      cpu: 1
+
+  taskManager:
+    resource:
+      memory: "4096m"
+      cpu: 4
+
+  podTemplate:
+    spec:
+      initContainers:
+        - name: fix-checkpoint-dir-owner
+          image: luftdaten-flink:local
+          command: ["sh", "-c", "chown -R 9999:9999 /opt/flink/checkpoints"]
+          securityContext:
+            runAsUser: 0
+          volumeMounts:
+            - name: checkpoints
+              mountPath: /opt/flink/checkpoints
+      containers:
+        - name: flink-main-container
+          volumeMounts:
+            - name: checkpoints
+              mountPath: /opt/flink/checkpoints
+      volumes:
+        - name: checkpoints
+          hostPath:
+            path: /home/docker/flink-checkpoints/
+            type: DirectoryOrCreate
+
+  flinkConfiguration:
+    execution.checkpointing.interval: "30s"
+    execution.checkpointing.storage: filesystem
+    high-availability.type: kubernetes
+    high-availability.storageDir: file:///opt/flink/checkpoints/ha
+    state.checkpoints.dir: file:///opt/flink/checkpoints
+    state.backend: hashmap
+
+    rest.profiling.enabled: "true"
+
+    taskmanager.numberOfTaskSlots: "4"
+    parallelism.default: "2"
+
+    # Fixed pool: 4 TaskManagers x (4 CPU, 4 GiB, 4 slots) = 16 CPU / 16 GiB,
+    # the same budget as the NebulaStream worker (NebulaWorkerDeployment.yaml:
+    # cpu 16, memory 16384Mi). Native session mode otherwise starts
+    # TaskManagers on demand for the slots jobs ask for (10 here: 5 jobs x
+    # parallelism 2) and releases idle ones, so without min == max the pool
+    # size would be whatever the jobs happened to request, not a budget.
+    slotmanager.number-of-slots.min: "16"
+    slotmanager.number-of-slots.max: "16"
+    # Spread the 10 requested slots across all four TaskManagers instead of
+    # filling them one by one. Filling would leave a TaskManager (a quarter of
+    # the budget) idle, whereas the NebulaStream worker's threads can use all
+    # of its 16 CPUs.
+    cluster.evenly-spread-out-slots: "true"
+
+    job.autoscaler.enabled: "false"

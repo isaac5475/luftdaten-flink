@@ -20,6 +20,18 @@
 #   KAFKA_NAMESPACE        namespace the broker pod lives in (e.g. "kafka")
 #   KAFKA_POLL_INTERVAL    seconds between lag polls (e.g. 2)
 #   KAFKA_EXEC_TIMEOUT     seconds before `kubectl exec` is given up on (e.g. 3)
+#
+# Optional, for concurrent multi-query runs (run.sh --multiquery):
+#   KAFKA_GROUP_PREFIX     poll every group whose id starts with this prefix
+#                          (one per query) on KAFKA_TOPIC instead of KAFKA_GROUP.
+#                          The kafka_lag rows then carry the SUM of lag over
+#                          those groups per partition (total unprocessed records
+#                          across all queries; log_end_offset is per topic, so it
+#                          is unaffected) and detail=groups=N, so a poll that saw
+#                          fewer groups than queries is visible. Each group's own
+#                          rows are written as event_type kafka_lag_group with the
+#                          group id in detail, for per-query lag.
+#   KAFKA_TOPIC            required with KAFKA_GROUP_PREFIX
 
 start_timeline_logging() {
     # Honour BENCHMARK_TIMELINE_DIR so run.sh --run-dir puts every artifact of a
@@ -47,6 +59,38 @@ start_timeline_logging() {
             # -k 2 forces SIGKILL 2s after SIGTERM if kubectl doesn't exit
             # on its own — without it, `timeout` can hang past its own
             # deadline on an unresponsive kubectl.
+            if [ -n "${KAFKA_GROUP_PREFIX:-}" ]; then
+                # --all-groups, not one --group per query: describing a group
+                # that does not exist yet (a job that has not committed its
+                # first checkpoint) fails the WHOLE command, which would blank
+                # every query's lag because of one. One exec also keeps the
+                # poll at a single broker-side JVM start.
+                RAW=$(timeout -k 2 "$KAFKA_EXEC_TIMEOUT" kubectl exec "$KAFKA_BROKER_POD" -n "$KAFKA_NAMESPACE" -- \
+                    bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 \
+                    --describe --all-groups 2>/dev/null \
+                    | awk -v p="$KAFKA_GROUP_PREFIX" -v t="$KAFKA_TOPIC" 'index($1, p) == 1 && $2 == t')
+                if [ -z "$RAW" ]; then
+                    echo "${TS},kafka_lag,NA,NA,NA,NA," >> "$TIMELINE_OUTPUT"
+                else
+                    echo "$RAW" | awk -v ts="$TS" '
+                        $3 ~ /^[0-9]+$/ && $6 ~ /^[0-9]+$/ {
+                            printf "%s,kafka_lag_group,%s,%s,%s,%s,%s\n", ts, $3, $4, $5, $6, $1
+                            groups[$1] = 1
+                            lag[$3] += $6
+                            if (!($3 in end) || $5 > end[$3]) end[$3] = $5
+                            if (!($3 in cur) || $4 < cur[$3]) cur[$3] = $4
+                        }
+                        END {
+                            n = 0; for (g in groups) n++
+                            # current_offset = the SLOWEST group on that partition.
+                            for (p in lag) printf "%s,kafka_lag,%s,%s,%s,%s,groups=%d\n", ts, p, cur[p], end[p], lag[p], n
+                        }
+                    ' >> "$TIMELINE_OUTPUT"
+                fi
+                sleep "$KAFKA_POLL_INTERVAL"
+                continue
+            fi
+
             RAW=$(timeout -k 2 "$KAFKA_EXEC_TIMEOUT" kubectl exec "$KAFKA_BROKER_POD" -n "$KAFKA_NAMESPACE" -- \
                 bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 \
                 --describe --group "$KAFKA_GROUP" 2>/dev/null)

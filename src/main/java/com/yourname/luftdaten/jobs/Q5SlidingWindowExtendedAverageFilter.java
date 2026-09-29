@@ -37,7 +37,7 @@ public class Q5SlidingWindowExtendedAverageFilter {
         // Offsets/group/deserializer live in BenchmarkKafkaSource so all five
         // queries read the stream identically; see that class for why
         // committedOffsets (not earliest) is required for autoscaler runs.
-        KafkaSource<String> source = BenchmarkKafkaSource.create(bootstrapServers, topic);
+        KafkaSource<String> source = BenchmarkKafkaSource.create(bootstrapServers, topic, BenchmarkKafkaSource.groupId(args));
         DataStream<String> stream = env.fromSource(source, WatermarkStrategy.noWatermarks(), "Kafka source");
         DataStream<SPS30Reading> withTimestamps = stream
                 .map(SPS30Parser::parseReading)

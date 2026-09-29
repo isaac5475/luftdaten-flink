@@ -55,20 +55,36 @@ source "$SCRIPT_DIR/utils/flink_metrics_logging.sh"
 #                     delivery) and save it to FILE. Optional: the load
 #                     pattern is identical across every query in a suite, so
 #                     run_all_queries.sh only passes this for the first one.
+# --multiquery        run Q1-Q5 CONCURRENTLY as five independent jobs in one
+#                     shared session cluster (k8s/multiquery/FlinkSessionCluster.yaml)
+#                     instead of the single application-mode job named by
+#                     entryClass in k8s/FlinkDeployment.yaml. Each query gets its
+#                     own Kafka consumer group (luftdaten-benchmark-qN) and its
+#                     own rtracker (rtracker-flink-qN), and its latency log lands
+#                     as latency_output_qN.log in one flat run directory -- the
+#                     layout analyze_all_results.py reads as a multi-query run.
+#                     The Flink counterpart of NebulaStreamBenchmarking's
+#                     `run.sh --query A --query B ...`.
+# --queries Q1,Q3     with --multiquery: run only these queries (default all five).
 # ---------------------------------------------------------------------------
 SKIP_BUILD=false
 SKIP_INFRA=false
 RUN_DIR=""
 PLOT_PATTERN_OUT=""
+MULTI=false
+MQ_FILTER=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --skip-build|-s)     SKIP_BUILD=true; shift ;;
         --skip-infra)        SKIP_INFRA=true; shift ;;
         --run-dir)           RUN_DIR="$2"; shift 2 ;;
         --plot-pattern-out)  PLOT_PATTERN_OUT="$2"; shift 2 ;;
-        *) echo "Unknown option: $1"; echo "Usage: ./run.sh [--skip-build] [--skip-infra] [--run-dir DIR] [--plot-pattern-out FILE]"; exit 1 ;;
+        --multiquery)        MULTI=true; shift ;;
+        --queries)           MQ_FILTER="$2"; shift 2 ;;
+        *) echo "Unknown option: $1"; echo "Usage: ./run.sh [--skip-build] [--skip-infra] [--run-dir DIR] [--plot-pattern-out FILE] [--multiquery [--queries Q1,Q3]]"; exit 1 ;;
     esac
 done
+[ -n "$MQ_FILTER" ] && [ "$MULTI" = false ] && { echo "ERROR: --queries only applies with --multiquery."; exit 1; }
 
 source ./.env
 
@@ -110,6 +126,41 @@ FLINK_METRICS_EXEC_TIMEOUT=${FLINK_METRICS_EXEC_TIMEOUT:-3}
 DATAGEN_CONFIG_YAML="k8s/DatagenConfig.yaml"
 DATAGEN_JOB_YAML="k8s/DatagenJob.yaml"
 FLINK_DEPLOYMENT_YAML="k8s/FlinkDeployment.yaml"
+FLINK_NAME="luftdaten-job"
+
+# ---------------------------------------------------------------------------
+# Multi-query mode: which queries, and each one's sink and consumer group.
+# ---------------------------------------------------------------------------
+MQ_SLUGS=()
+MQ_CLASSES=()
+if [ "$MULTI" = true ]; then
+    FLINK_DEPLOYMENT_YAML="k8s/multiquery/FlinkSessionCluster.yaml"
+    FLINK_NAME="luftdaten-job-session"
+    FLINK_METRICS_REST_SERVICE="${FLINK_NAME}-rest"
+    MQ_ALL=(
+        "q1:com.yourname.luftdaten.jobs.Q1AQIHazardLevelStatelessFilterSPS30"
+        "q2:com.yourname.luftdaten.jobs.Q2CoarseParticleDominanceFilterSPS30"
+        "q3:com.yourname.luftdaten.jobs.Q3TumblingWindowMapSPS30"
+        "q4:com.yourname.luftdaten.jobs.Q4SlidingWindowFilterSPS30"
+        "q5:com.yourname.luftdaten.jobs.Q5SlidingWindowExtendedAverageFilter"
+    )
+    for entry in "${MQ_ALL[@]}"; do
+        slug="${entry%%:*}"
+        if [ -n "$MQ_FILTER" ] && [[ ",${MQ_FILTER,,}," != *",${slug},"* ]]; then
+            continue
+        fi
+        MQ_SLUGS+=("$slug")
+        MQ_CLASSES+=("${entry#*:}")
+    done
+    [ ${#MQ_SLUGS[@]} -eq 0 ] && { echo "ERROR: --queries '$MQ_FILTER' matched none of q1..q5."; exit 1; }
+    # One consumer group per query, all under this prefix -- see
+    # BenchmarkKafkaSource.groupId for why sharing one would split the topic.
+    KAFKA_GROUP_PREFIX="${KAFKA_GROUP}-q"
+    # One poll covers every job, and a poll cut short writes nothing.
+    FLINK_METRICS_POLL_BUDGET=$(( FLINK_METRICS_EXEC_TIMEOUT * 8 * ${#MQ_SLUGS[@]} ))
+    export KAFKA_TOPIC KAFKA_GROUP_PREFIX FLINK_METRICS_POLL_BUDGET
+    echo "Multi-query mode: ${#MQ_SLUGS[@]} concurrent jobs (${MQ_SLUGS[*]}) in session cluster $FLINK_NAME"
+fi
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -132,8 +183,17 @@ topic_end_offsets() {
         | awk -F':' '{s+=$3} END{print s+0}'
 }
 
-# Total consumer lag across partitions for the benchmark's consumer group.
+# Total consumer lag across partitions for the benchmark's consumer group
+# (multi-query: summed over every query's group).
 consumer_lag() {
+    if [ "$MULTI" = true ]; then
+        timeout -k 2 15 kubectl exec "$KAFKA_BROKER_POD" -n "$KAFKA_NAMESPACE" -- \
+            bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 \
+            --describe --all-groups 2>/dev/null \
+            | awk -v p="$KAFKA_GROUP_PREFIX" -v t="$KAFKA_TOPIC" \
+                'index($1, p) == 1 && $2 == t && $3 ~ /^[0-9]+$/ && $6 ~ /^[0-9]+$/ {s+=$6; n++} END{print (n?s+0:"NA")}'
+        return
+    fi
     timeout -k 2 15 kubectl exec "$KAFKA_BROKER_POD" -n "$KAFKA_NAMESPACE" -- \
         bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 \
         --describe --group "$KAFKA_GROUP" 2>/dev/null \
@@ -321,12 +381,23 @@ kubectl apply -f k8s/RTrackerConfig.yaml
 # --plot-pattern-out depends on it existing, so it is applied unconditionally
 # rather than adding a first-run-only special case.
 kubectl apply -f k8s/DatagenService.yaml
-kubectl apply -f k8s/RTrackerDeployment.yaml
-kubectl apply -f k8s/RTrackerService.yaml
+# rtracker Deployments (and their app labels) this run's sinks write to: the
+# shared one, or one per query in multi-query mode.
+RTRACKER_APPS=()
+if [ "$MULTI" = true ]; then
+    for sl in "${MQ_SLUGS[@]}"; do
+        kubectl apply -f "k8s/multiquery/RTrackerFlink-${sl}.yaml"
+        RTRACKER_APPS+=("rtracker-flink-${sl}")
+    done
+else
+    kubectl apply -f k8s/RTrackerDeployment.yaml
+    kubectl apply -f k8s/RTrackerService.yaml
+    RTRACKER_APPS=("rtracker")
+fi
 
 (
-    kubectl rollout restart deployment/rtracker
-    kubectl rollout status deployment/rtracker
+    for app in "${RTRACKER_APPS[@]}"; do kubectl rollout restart "deployment/$app"; done
+    for app in "${RTRACKER_APPS[@]}"; do kubectl rollout status "deployment/$app"; done
 ) > /tmp/luftdaten-rtracker-restart.log 2>&1 &
 RTRACKER_PID=$!
 
@@ -342,9 +413,13 @@ RTRACKER_PID=$!
     # restarts without losing offsets, but that means after recreating the topic
     # above, any old committed offsets may point past the new (empty) log.
     # Delete the group so each run starts clean against the fresh topic.
-    kubectl exec "$KAFKA_BROKER_POD" -n "$KAFKA_NAMESPACE" -- \
-        bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 \
-        --delete --group "$KAFKA_GROUP" 2>/dev/null || true
+    # Multi-query: every query's own group too. One exec per group, because a
+    # delete naming a group that does not exist can fail the others with it.
+    for grp in "$KAFKA_GROUP" "${MQ_SLUGS[@]/#/${KAFKA_GROUP}-}"; do
+        kubectl exec "$KAFKA_BROKER_POD" -n "$KAFKA_NAMESPACE" -- \
+            bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 \
+            --delete --group "$grp" 2>/dev/null || true
+    done
 ) > /tmp/luftdaten-topic-reset.log 2>&1 &
 TOPIC_PID=$!
 
@@ -355,18 +430,21 @@ wait "$TOPIC_PID"    || { echo "ERROR: topic reset failed:";      cat /tmp/luftd
 # connect. The Deployment now uses strategy Recreate, but a terminating pod can
 # still briefly back the Service, which would point the (parallelism-1) socket
 # sink at a dying pod.
-for _ in $(seq 1 30); do
-    RTRACKER_PODS=$(kubectl get pod -l app=rtracker --no-headers 2>/dev/null | wc -l)
-    [ "$RTRACKER_PODS" = "1" ] && break
-    sleep 2
+for app in "${RTRACKER_APPS[@]}"; do
+    for _ in $(seq 1 30); do
+        RTRACKER_PODS=$(kubectl get pod -l "app=$app" --no-headers 2>/dev/null | wc -l)
+        [ "$RTRACKER_PODS" = "1" ] && break
+        sleep 2
+    done
+    echo "$app restarted (pods: ${RTRACKER_PODS:-?})."
 done
-echo "rtracker restarted (pods: ${RTRACKER_PODS:-?}) and topic '$KAFKA_TOPIC' recreated empty."
+echo "topic '$KAFKA_TOPIC' recreated empty."
 
 # The autoscaler keeps its decision history in a ConfigMap that outlives the
 # FlinkDeployment. Left in place it leaks the previous query's parallelism into
 # the next run: in the archived half-dataset suite Q1 started at parallelism 1
 # instead of the spec's 2, because the preceding suite had scaled it down.
-kubectl delete configmap "autoscaler-luftdaten-job" --ignore-not-found >/dev/null 2>&1 || true
+kubectl delete configmap "autoscaler-${FLINK_NAME}" --ignore-not-found >/dev/null 2>&1 || true
 
 # Measurement-hygiene check: the NebulaStream side of the thesis shares this
 # cluster. Its pods were resident (and holding ~870 MiB) during past Flink runs.
@@ -381,14 +459,18 @@ PREP_DONE_EPOCH=$(date +%s)
 # ---------------------------------------------------------------------------
 # Deploy the job under test
 # ---------------------------------------------------------------------------
-ENTRY_CLASS=$(awk '/entryClass:/ {print $2; exit}' "$FLINK_DEPLOYMENT_YAML")
 AUTOSCALER_ENABLED=$(awk -F'"' '/job.autoscaler.enabled:/ {print $2; exit}' "$FLINK_DEPLOYMENT_YAML")
+TASK_SLOTS=$(awk -F'"' '/taskmanager.numberOfTaskSlots:/ {print $2; exit}' "$FLINK_DEPLOYMENT_YAML")
+FLINK_WAIT_TIMEOUT=${FLINK_WAIT_TIMEOUT:-420}
+MQ_JOB_IDS=()
+
+if [ "$MULTI" = false ]; then
+ENTRY_CLASS=$(awk '/entryClass:/ {print $2; exit}' "$FLINK_DEPLOYMENT_YAML")
 JOB_PARALLELISM=$(awk '/^    parallelism:/ {print $2; exit}' "$FLINK_DEPLOYMENT_YAML")
 echo "Deploying Flink (entryClass=$ENTRY_CLASS, autoscaler=$AUTOSCALER_ENABLED, parallelism=$JOB_PARALLELISM)..."
 kubectl apply -f "$FLINK_DEPLOYMENT_YAML"
 
 echo "Waiting for Flink job to reach RUNNING..."
-FLINK_WAIT_TIMEOUT=${FLINK_WAIT_TIMEOUT:-420}
 FLINK_WAIT_START=$(date +%s)
 while true; do
     STATE=$(kubectl get flinkdeployment luftdaten-job -o jsonpath='{.status.jobStatus.state}' 2>/dev/null || true)
@@ -415,8 +497,94 @@ echo "Flink RUNNING after $((FLINK_READY_EPOCH - PREP_DONE_EPOCH))s."
 # visible in the run log. The per-vertex truth is in parallelism_*.csv.
 sleep 3
 TM_PODS=$(kubectl get pods -l component=taskmanager --no-headers 2>/dev/null | grep -c luftdaten-job || true)
-TASK_SLOTS=$(awk -F'"' '/taskmanager.numberOfTaskSlots:/ {print $2; exit}' "$FLINK_DEPLOYMENT_YAML")
 echo "TaskManager pods: ${TM_PODS:-0} (spec parallelism ${JOB_PARALLELISM}, ${TASK_SLOTS:-4} slots each)"
+else
+    # --- Multi-query: one session cluster, then five independent jobs --------
+    ENTRY_CLASS="multiquery:$(IFS=,; echo "${MQ_SLUGS[*]}")"
+    JOB_PARALLELISM=$(awk -F'"' '/parallelism.default:/ {print $2; exit}' "$FLINK_DEPLOYMENT_YAML")
+    MIN_SLOTS=$(awk -F'"' '/slotmanager.number-of-slots.min:/ {print $2; exit}' "$FLINK_DEPLOYMENT_YAML")
+    EXPECTED_TMS=$(( MIN_SLOTS / TASK_SLOTS ))
+    echo "Deploying Flink session cluster $FLINK_NAME (${EXPECTED_TMS} TaskManagers x ${TASK_SLOTS} slots, autoscaler=$AUTOSCALER_ENABLED)..."
+    # Kubernetes HA keeps submitted job graphs in ConfigMaps keyed by the
+    # cluster id. A session JobManager that finds leftovers from an earlier run
+    # (one whose teardown was interrupted) RECOVERS those jobs, and the pool
+    # would then serve the previous run's five jobs next to this run's five.
+    kubectl delete configmap -l "app=$FLINK_NAME,configmap-type=high-availability" --ignore-not-found >/dev/null 2>&1 || true
+    kubectl apply -f "$FLINK_DEPLOYMENT_YAML"
+
+    FLINK_WAIT_START=$(date +%s)
+    flink_wait_or_die() {  # $1 = what is being waited for
+        if [ $(( $(date +%s) - FLINK_WAIT_START )) -gt "$FLINK_WAIT_TIMEOUT" ]; then
+            echo "ERROR: $1 not reached within ${FLINK_WAIT_TIMEOUT}s."
+            kubectl get flinkdeployment "$FLINK_NAME" -o yaml | tail -40 || true
+            kubectl get pods -l "app=$FLINK_NAME" || true
+            # The usual cause: the 16-CPU pool does not fit next to resident
+            # NebulaStream pods (their CPU requests alone can fill the node).
+            kubectl get events --field-selector reason=FailedScheduling --no-headers 2>/dev/null \
+                | grep "$FLINK_NAME" | tail -3 || true
+            exit 1
+        fi
+        sleep 2
+    }
+    until [ "$(kubectl get flinkdeployment "$FLINK_NAME" -o jsonpath='{.status.jobManagerDeploymentStatus}' 2>/dev/null)" = "READY" ]; do
+        flink_wait_or_die "session JobManager READY"
+    done
+
+    # slotmanager.number-of-slots.min makes the ResourceManager start the whole
+    # pool up front. Wait for all of it BEFORE submitting anything: jobs that
+    # are scheduled while TaskManagers are still arriving get packed onto the
+    # first ones, and the placement then no longer reflects the spread-out
+    # configuration the run claims.
+    until [ "$(kubectl get pods -l "app=$FLINK_NAME,component=taskmanager" --no-headers 2>/dev/null | grep -c ' Running ')" -ge "$EXPECTED_TMS" ]; do
+        flink_wait_or_die "${EXPECTED_TMS} running TaskManagers"
+    done
+    JM_POD=$(kubectl get pod -l "app=$FLINK_NAME,component=jobmanager" -o jsonpath='{.items[0].metadata.name}')
+    # Pods Running is not TaskManagers REGISTERED; submitting before they have
+    # registered their slots has the same packing effect as above.
+    until [ "$(kubectl exec "$JM_POD" -c flink-main-container -- curl -s localhost:8081/overview 2>/dev/null \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin).get("slots-total",0))' 2>/dev/null)" = "$MIN_SLOTS" ]; do
+        flink_wait_or_die "${MIN_SLOTS} registered slots"
+    done
+    echo "Session cluster ready after $(( $(date +%s) - FLINK_WAIT_START ))s: ${EXPECTED_TMS} TaskManagers, ${MIN_SLOTS} slots."
+
+    # Submitted with the Flink CLI from inside the JobManager pod rather than
+    # as FlinkSessionJob CRs -- see the header of FlinkSessionCluster.yaml.
+    # Same four arguments as the sequential suite, plus the per-query sink host
+    # and consumer group.
+    for idx in "${!MQ_SLUGS[@]}"; do
+        sl="${MQ_SLUGS[$idx]}"
+        OUT=$(kubectl exec "$JM_POD" -c flink-main-container -- /opt/flink/bin/flink run -d -t remote \
+            -Drest.address=localhost -Drest.port=8081 -p "$JOB_PARALLELISM" \
+            -c "${MQ_CLASSES[$idx]}" /opt/flink/usrlib/luftdaten-flink-0.1.jar \
+            "my-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092" "$KAFKA_TOPIC" \
+            "rtracker-flink-${sl}" 9000 "${KAFKA_GROUP_PREFIX}${sl#q}" 2>&1) || true
+        JID=$(echo "$OUT" | grep -oE 'JobID [0-9a-f]{32}' | awk '{print $2}' | head -1)
+        if [ -z "$JID" ]; then
+            echo "ERROR: submitting $sl (${MQ_CLASSES[$idx]}) failed:"
+            echo "$OUT" | tail -20
+            exit 1
+        fi
+        MQ_JOB_IDS+=("$JID")
+        echo "  submitted $sl -> job $JID (sink rtracker-flink-${sl}, group ${KAFKA_GROUP_PREFIX}${sl#q})"
+    done
+
+    echo "Waiting for all ${#MQ_JOB_IDS[@]} jobs to reach RUNNING..."
+    until [ "$(kubectl exec "$JM_POD" -c flink-main-container -- curl -s localhost:8081/jobs 2>/dev/null \
+            | python3 -c 'import json,sys; ids=set(sys.argv[1:]); print(sum(1 for j in json.load(sys.stdin)["jobs"] if j["id"] in ids and j["status"]=="RUNNING"))' "${MQ_JOB_IDS[@]}" 2>/dev/null)" = "${#MQ_JOB_IDS[@]}" ]; do
+        flink_wait_or_die "all jobs RUNNING"
+    done
+    FLINK_READY_EPOCH=$(date +%s)
+    echo "Flink RUNNING after $((FLINK_READY_EPOCH - PREP_DONE_EPOCH))s."
+    # Nothing else may be running in the pool (see the HA note above).
+    ACTIVE_JOBS=$(kubectl exec "$JM_POD" -c flink-main-container -- curl -s localhost:8081/jobs 2>/dev/null \
+        | python3 -c 'import json,sys; print(sum(1 for j in json.load(sys.stdin)["jobs"] if j["status"] not in ("FINISHED","CANCELED","FAILED")))' 2>/dev/null || echo "?")
+    if [ "$ACTIVE_JOBS" != "${#MQ_JOB_IDS[@]}" ]; then
+        echo "ERROR: the session cluster runs ${ACTIVE_JOBS} jobs, expected exactly ${#MQ_JOB_IDS[@]}."
+        exit 1
+    fi
+    TM_PODS=$(kubectl get pods -l "app=$FLINK_NAME,component=taskmanager" --no-headers 2>/dev/null | wc -l)
+    echo "TaskManager pods: ${TM_PODS} (${#MQ_JOB_IDS[@]} jobs x parallelism ${JOB_PARALLELISM}, ${TASK_SLOTS} slots each)"
+fi
 
 # Started now, before datagen, so the timeline captures the baseline (lag=0)
 # period as well as the burst.
@@ -572,7 +740,27 @@ progress_bar "$OBSERVE_SECONDS"
 # schedules, which lag is not. Lag is still recorded as a cross-check
 # (final_consumer_lag in run_metadata) and it is what evidences that the backlog
 # actually emptied.
-RTRACKER_POD=$(kubectl get pod -l app=rtracker -o jsonpath='{.items[0].metadata.name}')
+# Parallel arrays: rtracker pod and the log it writes, one entry per sink.
+RTRACKER_POD_LIST=()
+RTRACKER_LOG_LIST=()
+for app in "${RTRACKER_APPS[@]}"; do
+    RTRACKER_POD_LIST+=("$(kubectl get pod -l "app=$app" -o jsonpath='{.items[0].metadata.name}')")
+done
+if [ "$MULTI" = true ]; then
+    for sl in "${MQ_SLUGS[@]}"; do RTRACKER_LOG_LIST+=("latency_output_${sl}.log"); done
+else
+    RTRACKER_LOG_LIST=("latency_output.log")
+fi
+# Combined size of every sink's log. Multi-query: the run is drained only when
+# ALL of them have stopped growing -- the slowest query sets the end.
+latency_log_bytes() {
+    local total=0 i sz
+    for i in "${!RTRACKER_POD_LIST[@]}"; do
+        sz=$(kubectl exec "${RTRACKER_POD_LIST[$i]}" -- stat -c %s "/app/latency-logs/${RTRACKER_LOG_LIST[$i]}" 2>/dev/null) || return 1
+        total=$((total + sz))
+    done
+    echo "$total"
+}
 DRAIN_TIMEOUT=${DRAIN_TIMEOUT:-240}
 LOG_STABLE_SECONDS=${LOG_STABLE_SECONDS:-45}
 echo "Waiting for output to stop (log stable for ${LOG_STABLE_SECONDS}s, timeout ${DRAIN_TIMEOUT}s)..."
@@ -581,7 +769,7 @@ DRAINED=false
 LAST_SIZE=-1
 STABLE_SINCE=$(date +%s)
 while [ $(( $(date +%s) - DRAIN_START )) -lt "$DRAIN_TIMEOUT" ]; do
-    SIZE=$(kubectl exec "$RTRACKER_POD" -- stat -c %s /app/latency-logs/latency_output.log 2>/dev/null || echo "$LAST_SIZE")
+    SIZE=$(latency_log_bytes || echo "$LAST_SIZE")
     if [ "$SIZE" != "$LAST_SIZE" ]; then
         LAST_SIZE="$SIZE"
         STABLE_SINCE=$(date +%s)
@@ -641,23 +829,50 @@ echo "Collecting results..."
 # Only latency_output.log — the previous version copied the whole directory,
 # which also transferred timestamped_tuples.log (~0.95x the size of the latency
 # log, so nearly double the bytes) that nothing in this repo ever reads.
-kubectl cp "$RTRACKER_POD":/app/latency-logs/latency_output.log "$LATENCY_DIR/latency_output.log"
-
 PY=venv/bin/python3
 [ -x "$PY" ] || PY=python3
-
-"$PY" ./latency-plotter.py --summary \
-    "$LATENCY_DIR/latency_output.log" \
-    -o "$PLOTS_DIR/latency_plot_${TIMESTAMP}.png" || true
+for i in "${!RTRACKER_POD_LIST[@]}"; do
+    pod="${RTRACKER_POD_LIST[$i]}"; log="${RTRACKER_LOG_LIST[$i]}"
+    if [ "$MULTI" = true ]; then
+        # Five multi-GB copies in a row: a single interrupted tar stream (kubectl
+        # cp defaults to --retries=0) would silently truncate one query's log,
+        # and the emptyDir is gone once the pod is. Retry, then compare sizes.
+        kubectl cp --retries=5 "$pod":"/app/latency-logs/$log" "$LATENCY_DIR/$log" || true
+        remote_bytes=$(kubectl exec "$pod" -- stat -c %s "/app/latency-logs/$log" 2>/dev/null || echo "?")
+        local_bytes=$(stat -c %s "$LATENCY_DIR/$log" 2>/dev/null || echo 0)
+        echo "  $log: ${local_bytes} bytes (pod holds ${remote_bytes})"
+        [ "$local_bytes" = "$remote_bytes" ] || echo "  !! WARNING: $log copy is incomplete (${local_bytes} of ${remote_bytes} bytes)."
+        plot_out="$PLOTS_DIR/latency_plot_${log#latency_output_}"; plot_out="${plot_out%.log}_${TIMESTAMP}.png"
+    else
+        kubectl cp "$pod":/app/latency-logs/latency_output.log "$LATENCY_DIR/latency_output.log"
+        plot_out="$PLOTS_DIR/latency_plot_${TIMESTAMP}.png"
+    fi
+    "$PY" ./latency-plotter.py --summary "$LATENCY_DIR/$log" -o "$plot_out" || true
+done
 
 echo "Stopping Flink..."
-kubectl delete flinkdeployment luftdaten-job --wait=true --timeout=120s || true
+if [ "$MULTI" = true ]; then
+    # The operator refuses to delete a session cluster that still has
+    # non-terminated jobs (CLEANUPFAILED, retried forever): without this the
+    # delete below timed out, the whole pool kept running and consuming 17 CPUs
+    # after the run "ended", and the suite then restored NebulaStream next to
+    # it. So cancel every job first, then wait for the CR to actually be gone.
+    for jid in $(kubectl exec "$JM_POD" -c flink-main-container -- curl -s localhost:8081/jobs 2>/dev/null \
+            | python3 -c 'import json,sys; print(" ".join(j["id"] for j in json.load(sys.stdin)["jobs"] if j["status"] not in ("FINISHED","CANCELED","FAILED")))' 2>/dev/null); do
+        kubectl exec "$JM_POD" -c flink-main-container -- curl -s -X PATCH "localhost:8081/jobs/${jid}?mode=cancel" -o /dev/null || true
+    done
+fi
+kubectl delete flinkdeployment "$FLINK_NAME" --wait=true --timeout=120s || true
+if kubectl get flinkdeployment "$FLINK_NAME" >/dev/null 2>&1; then
+    echo "  !! WARNING: FlinkDeployment $FLINK_NAME is still present after the delete -- its pods may still be running:"
+    kubectl get pods -l "app=$FLINK_NAME" --no-headers 2>/dev/null || true
+fi
 kubectl delete job datagen-run --ignore-not-found
 # `delete flinkdeployment` returns when the operator drops its finalizer, not
 # when the pods are gone. Without this barrier a terminating 4-CPU TaskManager
 # overlaps the next query's JobManager, inflating that query's startup time and
 # mixing two queries' footprints in the resource CSV.
-kubectl wait --for=delete pod -l app=luftdaten-job --timeout=90s 2>/dev/null || true
+kubectl wait --for=delete pod -l "app=$FLINK_NAME" --timeout=90s 2>/dev/null || true
 
 # ---------------------------------------------------------------------------
 # Run metadata — everything needed to interpret or reproduce this run, in one
@@ -671,8 +886,26 @@ METADATA_FILE="$METADATA_DIR/run_${TIMESTAMP}.json"
 
 GIT_COMMIT=$(git rev-parse HEAD 2>/dev/null || echo "unknown")
 GIT_DIRTY=$(test -n "$(git status --porcelain 2>/dev/null)" && echo true || echo false)
+MULTIQUERY_JSON="null"
+if [ "$MULTI" = true ]; then
+    MULTIQUERY_JSON=$(
+        for idx in "${!MQ_SLUGS[@]}"; do
+            sl="${MQ_SLUGS[$idx]}"
+            printf '%s\t%s\t%s\t%s\t%s\n' "$sl" "${MQ_CLASSES[$idx]}" "${MQ_JOB_IDS[$idx]}" \
+                "rtracker-flink-${sl}" "${KAFKA_GROUP_PREFIX}${sl#q}"
+        done | python3 -c '
+import json, sys
+qs = [dict(zip(("slug", "entry_class", "job_id", "sink_host", "kafka_group"), l.rstrip("\n").split("\t"))) for l in sys.stdin]
+print(json.dumps({"session_cluster": sys.argv[1], "taskmanagers": int(sys.argv[2]), "slots_per_taskmanager": int(sys.argv[3]),
+                  "slots_total": int(sys.argv[4]), "queries": qs}, indent=4))' \
+            "$FLINK_NAME" "${TM_PODS:-0}" "${TASK_SLOTS:-0}" "${MIN_SLOTS:-0}"
+    )
+fi
+
 cat > "$METADATA_FILE" << EOF
 {
+  "system": "flink",
+  "mode": "$([ "$MULTI" = true ] && echo multiquery || echo single)",
   "timestamp": "$TIMESTAMP",
   "entry_class": "$ENTRY_CLASS",
   "autoscaler_enabled": ${AUTOSCALER_ENABLED:-null},
@@ -714,10 +947,11 @@ cat > "$METADATA_FILE" << EOF
   },
 
   "kafka_topic": "$KAFKA_TOPIC",
-  "kafka_group": "$KAFKA_GROUP",
+  "kafka_group": "$([ "$MULTI" = true ] && echo "${KAFKA_GROUP_PREFIX}*" || echo "$KAFKA_GROUP")",
   "kafka_partitions": $(awk '/partitions:/ {print $2; exit}' k8s/topic.yaml),
   "co_tenant_pods": ${CO_TENANTS:-0},
-  "kafka_starting_offsets": "${KAFKA_STARTING_OFFSETS:-committed}"
+  "kafka_starting_offsets": "${KAFKA_STARTING_OFFSETS:-committed}",
+  "multiquery": $MULTIQUERY_JSON
 }
 EOF
 echo "Metadata saved: $METADATA_FILE"
@@ -741,5 +975,10 @@ CONFIG_SNAPSHOT="${RUN_DIR:-.}/config_snapshot"
 mkdir -p "$CONFIG_SNAPSHOT"
 cp "$FLINK_DEPLOYMENT_YAML" "$DATAGEN_CONFIG_YAML" "$DATAGEN_JOB_YAML" \
    k8s/topic.yaml k8s/RTrackerConfig.yaml .env "$CONFIG_SNAPSHOT/" 2>/dev/null || true
+# Every query's rtracker, not just the first (the NebulaStream harness's
+# multi-query snapshot copied only one and had to be completed by hand).
+for sl in "${MQ_SLUGS[@]}"; do
+    cp "k8s/multiquery/RTrackerFlink-${sl}.yaml" "$CONFIG_SNAPSHOT/" 2>/dev/null || true
+done
 
 echo "Done."
