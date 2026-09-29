@@ -80,7 +80,11 @@ def newest(pattern):
 
 
 def find_timeline_csv(query_dir):
-    excluded = ("resources_", "parallelism_", "backpressure_", "throughput_", "checkpoints_")
+    # burst_pattern.csv sits next to the timeline in a flat multi-query run
+    # directory (a sequential suite keeps it in the suite root) and sorts after
+    # the timestamped timeline, so it would otherwise be picked as the timeline.
+    excluded = ("resources_", "parallelism_", "backpressure_", "throughput_", "checkpoints_",
+                "burst_pattern")
     candidates = [
         p
         for p in glob.glob(os.path.join(query_dir, "*.csv"))
@@ -486,7 +490,15 @@ def burst_windows(phases, min_seconds=20):
     return [(a, b) for a, b in spans if b - a >= min_seconds]
 
 
-def load_pending_series(path):
+def other_job(row, job_id):
+    """True for a row of a job other than `job_id`. A multi-query run polls every
+    job of the shared session cluster into one CSV, keyed by job_id; each
+    query's analysis keeps only its own job's rows. NA rows (no job reachable
+    at all) belong to every job, since they are what measures downtime."""
+    return bool(job_id) and row.get("job_id") not in (job_id, "NA", None, "")
+
+
+def load_pending_series(path, job_id=None):
     """(epoch_second, pendingRecords) for the engine's SOURCE vertices.
 
     This is the engine's own view of how far behind it is, and it is the only
@@ -503,6 +515,8 @@ def load_pending_series(path):
     per_time = defaultdict(float)
     with open(path, newline="") as fh:
         for row in csv.DictReader(fh):
+            if other_job(row, job_id):
+                continue
             if not str(row.get("vertex_name", "")).startswith("Source"):
                 continue
             value = row.get("pending_records")
@@ -645,7 +659,7 @@ def latency_recovery(recv_ms, lat_ms, windows, steady_p95, bin_s=5,
 # ------------------------------------------------------------------ other CSVs
 
 
-def load_parallelism(path):
+def load_parallelism(path, job_id=None):
     """Applied parallelism per vertex over time + restart accounting.
 
     A restart shows up two ways: the job_id changes, or the poller writes NA
@@ -661,6 +675,8 @@ def load_parallelism(path):
     interval = 5.0
     with open(path, newline="") as fh:
         for row in csv.DictReader(fh):
+            if other_job(row, job_id):
+                continue
             rows += 1
             if row.get("vertex_id") in (None, "", "NA"):
                 na_stretch += 1
@@ -791,12 +807,14 @@ def observed_engine_pods(path, prefix):
     return sorted(pods)
 
 
-def load_backpressure(path):
+def load_backpressure(path, job_id=None):
     if not path or not os.path.exists(path):
         return None
     per_vertex = defaultdict(lambda: {"busy": [], "bp": []})
     with open(path, newline="") as fh:
         for row in csv.DictReader(fh):
+            if other_job(row, job_id):
+                continue
             name = row.get("vertex_name")
             if not name or name == "NA":
                 continue
@@ -847,6 +865,17 @@ def scaling_events(timeline_csv):
 # ------------------------------------------------------------------- reporting
 
 
+def query_job_id(metadata, name):
+    """The Flink job id a multi-query run recorded for query `name` (q3), else
+    None. Only Flink's run.sh --multiquery records one; a NebulaStream
+    multi-query run has no per-query job rows to split, so it stays None."""
+    mq = (metadata or {}).get("multiquery") if isinstance(metadata, dict) else None
+    for q in (mq or {}).get("queries", []) or []:
+        if q.get("slug") == name:
+            return q.get("job_id") or None
+    return None
+
+
 def analyse_query(query_dir, pod_prefix=None, latency_path=None, name=None):
     latency_path = latency_path or find_latency_log(query_dir)
     result = {
@@ -855,6 +884,7 @@ def analyse_query(query_dir, pod_prefix=None, latency_path=None, name=None):
         "metadata": load_metadata(query_dir),
         "issues": [],
     }
+    job_id = query_job_id(result["metadata"], result["name"])
     if not latency_path:
         result["issues"].append("no latency_output.log")
         return result
@@ -913,7 +943,7 @@ def analyse_query(query_dir, pod_prefix=None, latency_path=None, name=None):
         windows = burst_windows(phases)
         result["burst_windows"] = [(a - production_epoch(meta, samples),
                                     b - production_epoch(meta, samples)) for a, b in windows]
-        pending = load_pending_series(newest(os.path.join(query_dir, "throughput_*.csv")))
+        pending = load_pending_series(newest(os.path.join(query_dir, "throughput_*.csv")), job_id)
         if pending:
             result["backlog_source"] = "engine pendingRecords"
             backlog_series = pending
@@ -971,7 +1001,7 @@ def analyse_query(query_dir, pod_prefix=None, latency_path=None, name=None):
             result["peak_rate"] = max((p[3] for p in phases), default=None)
             result["peak_over_design_mean"] = result["peak_rate"] / design_mean
 
-    result["parallelism"] = load_parallelism(newest(os.path.join(query_dir, "parallelism_*.csv")))
+    result["parallelism"] = load_parallelism(newest(os.path.join(query_dir, "parallelism_*.csv")), job_id)
     prefix = pod_prefix or engine_prefix(meta)
     result["pod_prefix"] = prefix
     result["resources"] = load_resources(
@@ -980,7 +1010,7 @@ def analyse_query(query_dir, pod_prefix=None, latency_path=None, name=None):
     result["engine_pods"] = observed_engine_pods(
         newest(os.path.join(query_dir, "resources_*.csv")), prefix
     )
-    result["backpressure"] = load_backpressure(newest(os.path.join(query_dir, "backpressure_*.csv")))
+    result["backpressure"] = load_backpressure(newest(os.path.join(query_dir, "backpressure_*.csv")), job_id)
     result["scaling_events"] = scaling_events(timeline)
     if result["backpressure"] is None:
         result["issues"].append("no backpressure_*.csv (run predates in-system metric collection)")
