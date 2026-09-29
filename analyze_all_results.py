@@ -374,6 +374,46 @@ def classify_phases(samples, design_mean_rate, window_s=10):
     return phases
 
 
+def datagen_schedule_phases(design_mean_rate, period_s, duration_s, fraction, distribution, t0):
+    """Ground-truth burst/baseline phases derived from the generator's own
+    schedule, for topologies with no Kafka lag signal to measure a curve from
+    (the 3-worker TCP-source topology has no Kafka at all).
+
+    datagen's Burst pattern (datagen_batch_shared.cpp: build_schedule) puts a
+    `fraction` share of every period's records in the first `distribution`
+    share of the period, each half spread EVENLY across its own buckets
+    (spread_even/even_split) -- so this is a clean two-level step function
+    (burst plateau, then baseline plateau), NOT the three-tier decay described
+    in `datagen-burst-semantics`, which is the pre-DATAGEN_SPREAD_BASELINE
+    default (even_split on the remainder, which crams it into the first
+    buckets and leaves the rest of the period silent). This function assumes
+    DATAGEN_SPREAD_BASELINE=1, which every suite in this repo runs with; check
+    the run's config_snapshot if that is ever in doubt.
+
+    Returns phases in the same shape classify_phases produces:
+    [(t0, t1, label, rate)], with t0/t1 in absolute epoch seconds.
+    """
+    if not (design_mean_rate and period_s > 0 and duration_s > 0 and 0 < distribution < 1):
+        return []
+    burst_s = distribution * period_s
+    baseline_s = period_s - burst_s
+    burst_rate = design_mean_rate * fraction / distribution
+    baseline_rate = design_mean_rate * (1 - fraction) / (1 - distribution) if distribution < 1 else 0.0
+
+    phases = []
+    t = 0.0
+    while t < duration_s - 1e-6:
+        b_end = min(t + burst_s, duration_s)
+        phases.append((t0 + t, t0 + b_end, "burst", burst_rate))
+        t = b_end
+        if t >= duration_s - 1e-6:
+            break
+        p_end = min(t + baseline_s, duration_s)
+        phases.append((t0 + t, t0 + p_end, "baseline", baseline_rate))
+        t = p_end
+    return phases
+
+
 def latency_by_phase(recv_ms, lat_ms, phases):
     """Bucket each sample by the input phase it was PRODUCED in.
 
@@ -894,6 +934,42 @@ def analyse_query(query_dir, pod_prefix=None, latency_path=None, name=None):
         expected = datagen.get("expected_records")
         if expected:
             result["record_shortfall_pct"] = 100.0 * (expected - produced) / expected
+    elif (
+        design_mean
+        and datagen.get("burst_fraction") is not None
+        and datagen.get("burst_distribution") is not None
+        and datagen.get("duration_seconds")
+    ):
+        # No Kafka in this topology (e.g. the 3-worker TCP-source suite), so
+        # there is no lag curve to measure a phase breakdown from -- but the
+        # generator's schedule is deterministic, so it can be reconstructed
+        # from config instead of measured. See datagen_schedule_phases().
+        t0 = production_epoch(meta, samples)
+        phases = datagen_schedule_phases(
+            design_mean_rate=design_mean,
+            period_s=period_ms / 1000.0,
+            duration_s=float(datagen["duration_seconds"]),
+            fraction=float(datagen["burst_fraction"]),
+            distribution=float(datagen["burst_distribution"]),
+            t0=t0,
+        )
+        if phases:
+            result["phase_source"] = (
+                "datagen schedule (ground truth from run config -- this "
+                "topology has no kafka_lag signal to measure a curve from)"
+            )
+            result["design_mean_rate"] = design_mean
+            result["phase_seconds"] = summarise_phase_seconds(phases)
+            result["latency_by_phase"] = latency_by_phase(recv, lat, phases)
+            windows = burst_windows(phases)
+            result["burst_windows"] = [(a - t0, b - t0) for a, b in windows]
+            steady = steady_state_latency(recv, lat, phases, windows)
+            result["steady_state"] = steady
+            result["latency_recovery"] = latency_recovery(
+                recv, lat, windows, (steady or {}).get("p95")
+            )
+            result["peak_rate"] = max((p[3] for p in phases), default=None)
+            result["peak_over_design_mean"] = result["peak_rate"] / design_mean
 
     result["parallelism"] = load_parallelism(newest(os.path.join(query_dir, "parallelism_*.csv")))
     prefix = pod_prefix or engine_prefix(meta)
@@ -1050,6 +1126,11 @@ def print_run(run_dir, queries):
         print("LATENCY by input phase (ms, p50 / p95) — burst = >=1.5x design mean rate, idle = <0.2x")
         print("  phase = the input rate when the record was PRODUCED, so burst-backlog drain")
         print("  is charged to the burst that caused it, not to the baseline it drains into.")
+        scheduled = [q["name"] for q in queries if q.get("phase_source")]
+        if scheduled:
+            print("  note: no kafka_lag signal in this topology to measure phases from — for "
+                  f"{', '.join(n[:40] for n in scheduled)}, phases are the generator's own")
+            print("  schedule (ground truth from config, not a measured curve); see datagen_schedule_phases().")
         print(f"  {'query':<40} {'burst':>18} {'baseline':>18} {'idle':>18} {'drain':>18}")
         for q in queries:
             by = q.get("latency_by_phase") or {}
