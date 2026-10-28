@@ -81,8 +81,8 @@ spec:
 
     taskmanager.numberOfTaskSlots: "4"
 
-    job.autoscaler.enabled: "true"
-    job.autoscaler.scaling.enabled: "true"
+    job.autoscaler.enabled: "false"
+    job.autoscaler.scaling.enabled: "false"
 
     # target utilization
     job.autoscaler.utilization.target: "0.7"
@@ -92,5 +92,5 @@ spec:
     # stabilize scaling decisions
     job.autoscaler.stabilization.interval: "30s"
     job.autoscaler.metrics.window: "1m"
-    job.autoscaler.vertex.max-parallelism: "32"
+    job.autoscaler.vertex.max-parallelism: "8"
     job.autoscaler.scale-down.interval: "30s"
