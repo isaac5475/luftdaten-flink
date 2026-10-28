@@ -1,5 +1,8 @@
 package com.yourname.luftdaten;
 
+import java.time.Duration;
+
+import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.serialization.SimpleStringSchema;
 import org.apache.flink.connector.kafka.source.KafkaSource;
 import org.apache.flink.connector.kafka.source.enumerator.initializer.OffsetsInitializer;
@@ -71,6 +74,45 @@ public final class BenchmarkKafkaSource {
             return args[GROUP_ID_ARG];
         }
         return GROUP_ID;
+    }
+
+    /**
+     * Watermarks for the windowed queries (Q3-Q5), generated IN the source, per
+     * Kafka split -- pass this to {@code env.fromSource}, not to a downstream
+     * {@code assignTimestampsAndWatermarks}.
+     *
+     * <p>Each partition is monotone in event time (time-sorted CSV, keyless sticky
+     * partitioning), but a source subtask reads several partitions interleaved.
+     * Assigning the watermark after the source let one partition run ahead and made
+     * the others' records late: 5s of event time is ~48us of wall clock at the
+     * 105,120x replay compression, and late records are dropped silently. Measured
+     * against the dataset's ground truth on 2026-10-28, that lost 41% of Q3's
+     * windows (Q4/Q5, with 1 h windows, lost 4-6%), while per-split watermarks
+     * brought Q3 to within 0.1%. withIdleness keeps the watermark advancing if a
+     * subtask ever holds no split (source parallelism above the partition count).
+     */
+    public static WatermarkStrategy<String> perSplitWatermarks() {
+        return WatermarkStrategy.<String>forBoundedOutOfOrderness(Duration.ofSeconds(5))
+                .withTimestampAssigner((line, previous) -> eventTimestamp(line))
+                .withIdleness(Duration.ofSeconds(10));
+    }
+
+    /**
+     * The event timestamp SensorReadingParser uses (second-to-last field; datagen
+     * appends its own timestamp last), same 0 fallback, without parsing the row.
+     */
+    public static long eventTimestamp(String line) {
+        String row = line.trim();
+        int last = row.lastIndexOf(',');
+        if (last <= 0) {
+            return 0L;
+        }
+        int prev = row.lastIndexOf(',', last - 1);
+        try {
+            return Long.parseLong(row.substring(prev + 1, last));
+        } catch (NumberFormatException e) {
+            return 0L;
+        }
     }
 
     public static KafkaSource<String> create(String bootstrapServers, String topic) {

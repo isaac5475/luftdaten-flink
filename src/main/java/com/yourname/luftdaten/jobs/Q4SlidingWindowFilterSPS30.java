@@ -2,7 +2,6 @@ package com.yourname.luftdaten.jobs;
 
 import java.time.Duration;
 
-import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.serialization.SimpleStringSchema;
 import org.apache.flink.connector.kafka.source.KafkaSource;
 import com.yourname.luftdaten.BenchmarkKafkaSource;
@@ -39,9 +38,9 @@ public class Q4SlidingWindowFilterSPS30 {
         // queries read the stream identically; see that class for why
         // committedOffsets (not earliest) is required for autoscaler runs.
         KafkaSource<String> source = BenchmarkKafkaSource.create(bootstrapServers, topic, BenchmarkKafkaSource.groupId(args));
-        DataStream<String> stream = env.fromSource(source, WatermarkStrategy.noWatermarks(), "Kafka source");
-        DataStream<SPS30Reading> correctReadings = stream.map(SPS30Parser::parseReading).filter(reading -> reading.getSensor_id() != null && reading.getN05() != null);
-        DataStream<SPS30Reading> withTimestamps = correctReadings.assignTimestampsAndWatermarks(WatermarkStrategy.<SPS30Reading>forBoundedOutOfOrderness(Duration.ofSeconds(5)).withTimestampAssigner((reading, timestamp) -> reading.getTimestamp()).withIdleness(Duration.ofSeconds(10)));
+        // Per-split watermarks in the source; see BenchmarkKafkaSource.perSplitWatermarks.
+        DataStream<String> stream = env.fromSource(source, BenchmarkKafkaSource.perSplitWatermarks(), "Kafka source");
+        DataStream<SPS30Reading> withTimestamps = stream.map(SPS30Parser::parseReading).filter(reading -> reading.getSensor_id() != null && reading.getN05() != null);
 
         withTimestamps.keyBy(SPS30Reading::getSensor_id).window(SlidingEventTimeWindows.of(Duration.ofHours(1), Duration.ofMinutes(10))).aggregate(new AverageProcessingWithDatagenTimestampFunction<>() {
                     @Override

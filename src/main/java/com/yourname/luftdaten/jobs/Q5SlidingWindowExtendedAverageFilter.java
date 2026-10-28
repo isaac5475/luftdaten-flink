@@ -2,7 +2,6 @@ package com.yourname.luftdaten.jobs;
 
 import java.time.Duration;
 
-import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.serialization.SimpleStringSchema;
 import org.apache.flink.api.java.tuple.Tuple5;
 import org.apache.flink.connector.kafka.source.KafkaSource;
@@ -38,14 +37,12 @@ public class Q5SlidingWindowExtendedAverageFilter {
         // queries read the stream identically; see that class for why
         // committedOffsets (not earliest) is required for autoscaler runs.
         KafkaSource<String> source = BenchmarkKafkaSource.create(bootstrapServers, topic, BenchmarkKafkaSource.groupId(args));
-        DataStream<String> stream = env.fromSource(source, WatermarkStrategy.noWatermarks(), "Kafka source");
+        // Per-split watermarks in the source; see BenchmarkKafkaSource.perSplitWatermarks.
+        DataStream<String> stream = env.fromSource(source, BenchmarkKafkaSource.perSplitWatermarks(), "Kafka source");
         DataStream<SPS30Reading> withTimestamps = stream
                 .map(SPS30Parser::parseReading)
                 .filter(r -> r.getSensor_id() != null && r.getP2() != null
-                        && r.getN1() != null && r.getN05() != null && r.getTS() != null)
-                .assignTimestampsAndWatermarks(WatermarkStrategy.<SPS30Reading>forBoundedOutOfOrderness(
-                        Duration.ofSeconds(5)).withTimestampAssigner((reading, timestamp) ->
-                        reading.getTimestamp()).withIdleness(Duration.ofSeconds(10)));
+                        && r.getN1() != null && r.getN05() != null && r.getTS() != null);
 
         withTimestamps
                 .keyBy(SPS30Reading::getSensor_id)

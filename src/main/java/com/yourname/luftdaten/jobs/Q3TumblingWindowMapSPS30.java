@@ -2,7 +2,6 @@ package com.yourname.luftdaten.jobs;
 
 import java.time.Duration;
 
-import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.serialization.SimpleStringSchema;
 import org.apache.flink.connector.kafka.source.KafkaSource;
 import com.yourname.luftdaten.BenchmarkKafkaSource;
@@ -34,22 +33,11 @@ public class Q3TumblingWindowMapSPS30 {
         // queries read the stream identically; see that class for why
         // committedOffsets (not earliest) is required for autoscaler runs.
         KafkaSource<String> source = BenchmarkKafkaSource.create(bootstrapServers, topic, BenchmarkKafkaSource.groupId(args));
-        DataStream<String> stream = env.fromSource(source, WatermarkStrategy.noWatermarks(), "Kafka source");
-        DataStream<SPS30Reading> correctReadings = stream.map(SPS30Parser::parseReading).filter(reading -> reading.getSensor_id() != null && reading.getP2() != null);
-        // Same watermark strategy as Q4/Q5, so the tumbling-vs-sliding comparison
-        // does not also vary the watermarking. On this dataset it is a no-op for
-        // lateness -- the source is strictly ordered in event time (0 backward
-        // steps across all 30,265,013 rows) and the KafkaSource watermarks per
-        // split, so nothing was ever dropped as late under forMonotonousTimestamps.
-        // withIdleness is the part that matters: if source parallelism ever
-        // exceeds the partition count (8), the surplus subtasks hold no splits and
-        // the global watermark, being their minimum, would never advance -- no
-        // window would ever fire. 5s of event time is ~48us of wall clock here,
-        // since replay compresses event time by 105,120x.
-        DataStream<SPS30Reading> withTimestamps = correctReadings.assignTimestampsAndWatermarks(
-                WatermarkStrategy.<SPS30Reading>forBoundedOutOfOrderness(Duration.ofSeconds(5))
-                        .withTimestampAssigner((reading, timestamp) -> reading.getTimestamp())
-                        .withIdleness(Duration.ofSeconds(10)));
+        // Per-split watermarks in the source, same strategy as Q4/Q5; see
+        // BenchmarkKafkaSource.perSplitWatermarks for why it must not be assigned
+        // after the source. Record timestamps survive the map/filter below.
+        DataStream<String> stream = env.fromSource(source, BenchmarkKafkaSource.perSplitWatermarks(), "Kafka source");
+        DataStream<SPS30Reading> withTimestamps = stream.map(SPS30Parser::parseReading).filter(reading -> reading.getSensor_id() != null && reading.getP2() != null);
 
         withTimestamps.keyBy(SPS30Reading::getSensor_id).window(TumblingEventTimeWindows.of(Duration.ofMinutes(1))).aggregate(new AverageProcessingWithDatagenTimestampFunction<>() {
                     @Override
