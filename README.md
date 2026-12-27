@@ -1,5 +1,36 @@
 # Luftdaten Flink container setup
 
+## Bachelor thesis artifacts
+
+This repository is the Flink side of the thesis comparing Apache Flink and NebulaStream under bursty
+load. The NebulaStream side is
+[NebulaStreamBenchmarking](https://github.com/isaac5475/NebulaStreamBenchmarking).
+
+**Code.** The thesis runs used branch `experiments_bursty`. Each run records its commit in
+`run_metadata/*.json`:
+
+| setup | queries | commit |
+|---|---|---|
+| F-Static (autoscaler off) | Q1, Q2 | `cf29e40` |
+| F-Static | Q3–Q5 (watermark-fix rerun, 2026-10-28) | `65ceaf7` |
+| F-Auto (autoscaler on) | Q1, Q2 | `c6fe88a` |
+| F-Auto | Q3–Q5 (watermark-fix rerun, 2026-10-28) | `16a8cf3` |
+
+Later commits only change analysis and plotting.
+
+**Results.** `benchmark_results/` is not in git. The thesis runs (`F-Static`, `F-Auto`, and
+`THESIS_RUNS.md`, which lists what each run is and the caveats for citing it) are attached to the
+[`thesis` release](https://github.com/isaac5475/luftdaten-flink/releases/tag/thesis) as
+`luftdaten-flink_benchmark_results_thesis.tar.gz`, with `SHA256SUMS`. Unpack the archive in the
+repository root; each run directory has its own `MANIFEST.sha256`.
+
+**Analysis.** `analyze_all_results.py` produces the per-run reports; `render_thesis_figures.py` and
+`restart_report.py` produce the per-setup figures and restart tables. `comparisons/` holds the
+cross-system comparison figures, tables and investigations; see `comparisons/README.md`.
+
+**AI assistance.** `ai_logs/` holds the Claude Code session transcripts for this work; see
+`ai_logs/README.md`.
+
 This repository provides a Docker Compose environment for an end-to-end Luftdaten stream processing demo.
 
 It uses two git submodules:

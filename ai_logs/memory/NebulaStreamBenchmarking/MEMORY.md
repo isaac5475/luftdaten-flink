@@ -1,0 +1,6 @@
+- [Kafka bridge k8s migration](kafka_bridge_k8s_migration.md) — SUPERSEDED: bridge removed 2026-08-22; kept for the newline/hostname bugs
+- [NES 3-worker distributed topology](nes-3worker-distributed-topology.md) — 3 workers over TCP, explicit UNION, sensor-partitioned split, and the four silent-failure traps
+- [Docker build network sandbox](docker_build_network_sandbox.md) — pip installs in docker build fail here; layer FROM an existing image instead
+- [Flink/NES harness parity](flink-nes-harness-parity.md) — luftdaten-flink is the reference; never patch the shared datagen. NES deliberately diverged 2026-08-22
+- [NES benchmark results invalid](nes-benchmark-results-invalid.md) — everything before 2026-07-30 unusable; first fully valid 5/5 suite landed 2026-08-22
+- [Work autonomously, no narration](work-autonomously-no-narration.md) — batch tool calls, fix minor issues directly, don't check in mid-task

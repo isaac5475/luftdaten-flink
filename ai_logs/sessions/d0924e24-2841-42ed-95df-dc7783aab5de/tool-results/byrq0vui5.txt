@@ -1,0 +1,202 @@
+         setup query      m    phase       p50       p95      mean  n_records  backlog_peak backlog_lower_bound  backlog_peak_at_s  recovery_s  latency_recovery_s  burst_start_s  burst_end_s
+0     F-Static    Q1  kafka   burst1   13942.0   24967.0   13825.1    2930860     1483547.0                True               82.0        22.6                35.0           -2.4         85.6
+1     F-Static    Q1  kafka   burst2    1265.0    6558.0    2214.9     887500      551209.0               False              328.0         5.0                 0.0          295.6        385.6
+2     F-Static    Q1  kafka   steady      28.0     103.0      45.5    2869380           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+3     F-Static    Q1  kafka  overall    1551.0   21263.0    6126.1    7341312           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+4     F-Static    Q2  kafka   burst1     380.0    2382.0     729.2    2152733       26706.0                True               70.0         5.9                 5.0           21.9         84.9
+5     F-Static    Q2  kafka   burst2     320.0    1972.0     636.0    1764996      115283.0               False              330.4         1.8                10.0          296.9        385.9
+6     F-Static    Q2  kafka   steady      38.0     103.0      49.8    2090960           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+7     F-Static    Q2  kafka  overall     199.0    3272.0     701.7    7034991           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+8     F-Static    Q3  kafka   burst1   51532.0   71629.0   50470.6    7777966     4331342.0                True               95.3        88.2                15.0            8.0         86.0
+9     F-Static    Q3  kafka   burst2   41947.0   64204.0   38890.6    8944484     3756398.0               False              390.0        83.7                 5.0          297.0        385.0
+10    F-Static    Q3  kafka   steady     453.0   42569.0    9252.7    6903185           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+11    F-Static    Q3  kafka  overall   36981.0   66766.0   33738.1   26479787           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+12    F-Static    Q4  kafka   burst1     606.0    6166.0    1511.6     160494       15486.0                True               44.8         6.5                 0.0           22.6         85.6
+13    F-Static    Q4  kafka   burst2     539.0    1550.0     704.4      54621        7947.0               False              332.3         9.3                 0.0          296.6        385.6
+14    F-Static    Q4  kafka   steady     391.0     590.0     402.2     290684           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+15    F-Static    Q4  kafka  overall     457.0    8557.0    1506.2     618912           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+16    F-Static    Q5  kafka   burst1    1806.0   14065.6    5099.6      18309      672480.0                True               46.5         2.7                 0.0           23.9         85.9
+17    F-Static    Q5  kafka   burst2     523.0    2743.0     936.6      19390       67198.0               False              323.9         1.6                25.0          296.9        384.9
+18    F-Static    Q5  kafka   steady     389.0     582.0     400.7      35486           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+19    F-Static    Q5  kafka  overall     444.0   12076.0    1963.1      86275           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+20      F-Auto    Q1  datag   burst1   83601.0   97177.0   64215.0    3102261           NaN                 NaN                NaN         NaN                25.0            0.0         90.0
+21      F-Auto    Q1  datag   burst2      59.0     299.0      95.5     870081           NaN                 NaN                NaN         NaN                 0.0          300.0        390.0
+22      F-Auto    Q1  datag   steady      50.0   38841.0    4174.8    2755181           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+23      F-Auto    Q1  datag  overall    5455.0   94402.0   31058.7    7617604           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+24      F-Auto    Q1  kafka   burst1   86184.0   97951.0   73337.6    2594242           NaN                 NaN                NaN         NaN                20.0           15.2         85.2
+25      F-Auto    Q1  kafka   burst2      59.0     323.0      96.3     881219           NaN                 NaN                NaN         NaN                 0.0          295.2        384.2
+26      F-Auto    Q1  kafka   steady      51.0   43624.0    5541.7    2875991           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+27      F-Auto    Q1  kafka  overall    5455.0   94402.0   31058.7    7617604           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+28      F-Auto    Q2  datag   burst1    1382.0   93236.0   13103.5    3029308           NaN                 NaN                NaN         NaN                 0.0            0.0         90.0
+29      F-Auto    Q2  datag   burst2     114.0     459.0     154.5    1690753           NaN                 NaN                NaN         NaN                 0.0          300.0        390.0
+30      F-Auto    Q2  datag   steady     192.0   71454.0   20437.7    2322096           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+31      F-Auto    Q2  datag  overall     346.0   87936.0   12665.4    7602783           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+32      F-Auto    Q2  kafka   burst1    1025.0   93406.0   14235.9    2603071           NaN                 NaN                NaN         NaN                 0.0           16.0         87.0
+33      F-Auto    Q2  kafka   burst2     117.0     428.0     155.0    1729486           NaN                 NaN                NaN         NaN                 0.0          298.0        386.0
+34      F-Auto    Q2  kafka   steady     913.0   72372.0   21864.7    2225930           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+35      F-Auto    Q2  kafka  overall     346.0   87936.0   12665.4    7602783           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+36      F-Auto    Q3  datag   burst1  122641.0  127792.0   95553.6    9320325     6263857.0                True              168.4       141.7                 0.0            0.0         90.0
+37      F-Auto    Q3  datag   burst2  206758.0  370875.0  242488.4    8742937    12201980.0                True              462.5         NaN                 5.0          300.0        390.0
+38      F-Auto    Q3  datag   steady   95384.0  182836.0  105213.0    6611075           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+39      F-Auto    Q3  datag  overall  125729.0  351905.0  146614.3   25842190           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+40      F-Auto    Q3  kafka   burst1  124284.0  127916.0  124377.4    5250759     6263857.0                True              168.4       145.6                 0.0           25.1         86.1
+41      F-Auto    Q3  kafka   burst2  206097.0  369656.0  232962.4    9487198    12201980.0                True              462.5         NaN                10.0          297.1        385.1
+42      F-Auto    Q3  kafka   steady   94152.0  184457.0  102680.1    5923387           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+43      F-Auto    Q3  kafka  overall  125729.0  351905.0  146614.3   25842190           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+44      F-Auto    Q4  datag   burst1    1337.0   91348.0   15490.3     240956      131531.0                True               46.5         3.7                 0.0            0.0         90.0
+45      F-Auto    Q4  datag   burst2   70830.0   80594.0   68321.8      56435     8262215.0                True              391.5        75.0                 0.0          300.0        390.0
+46      F-Auto    Q4  datag   steady     439.0   60477.0    9411.8     279136           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+47      F-Auto    Q4  datag  overall    1057.5   88368.0   21487.7     664086           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+48      F-Auto    Q4  kafka   burst1     752.0   91446.0   16285.7     191099      131531.0                True               46.5         2.4                 0.0           24.1         86.1
+49      F-Auto    Q4  kafka   burst2   70883.0   80600.0   67867.5      56065     8262215.0                True              391.5        78.9                 0.0          298.1        386.1
+50      F-Auto    Q4  kafka   steady     446.0   63427.0   11628.8     291944           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+51      F-Auto    Q4  kafka  overall    1057.5   88368.0   21487.7     664086           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+52      F-Auto    Q5  datag   burst1    2855.0   98325.0   29749.1      31694      121172.0                True               46.6         3.6                 0.0            0.0         90.0
+53      F-Auto    Q5  datag   burst2   89529.0   95763.0   84080.3      20317     9792309.0                True              397.1        91.0                25.0          300.0        390.0
+54      F-Auto    Q5  datag   steady     470.0   64880.8   13164.3      33705           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+55      F-Auto    Q5  datag  overall   11193.0   97722.0   40024.1      97990           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+56      F-Auto    Q5  kafka   burst1    1430.5   98374.0   31027.0      27892      121172.0                True               46.6         1.0                 0.0           16.3         87.3
+57      F-Auto    Q5  kafka   burst2   89517.0   95761.9   83626.2      20543     9792309.0                True              397.1        94.6                25.0          298.3        386.3
+58      F-Auto    Q5  kafka   steady     484.0   67607.8   15578.4      35424           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+59      F-Auto    Q5  kafka  overall   11193.0   97722.0   40024.1      97990           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+60  NES-Single    Q1  kafka   burst1      15.0     276.0      50.5    2963113           NaN                 NaN                NaN         NaN                 5.0           -2.4         86.6
+61  NES-Single    Q1  kafka   burst2      14.0     408.0      61.4     880012           NaN                 NaN                NaN         NaN                 0.0          297.6        385.6
+62  NES-Single    Q1  kafka   steady       8.0      72.0      16.7    2874335           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+63  NES-Single    Q1  kafka  overall      10.0     215.0      47.8    7341407           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+64  NES-Single    Q2  kafka   burst1      15.0     474.0      70.6    2611056           NaN                 NaN                NaN         NaN                 0.0           -0.0         85.0
+65  NES-Single    Q2  kafka   burst2      15.0     510.0      65.7    1763716           NaN                 NaN                NaN         NaN                10.0          297.0        386.0
+66  NES-Single    Q2  kafka   steady       8.0      57.0      15.0    2093751           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+67  NES-Single    Q2  kafka  overall      12.0     302.0      52.3    7034963           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+68  NES-Single    Q3  kafka   burst1     352.0    1433.0     478.5    8599290           NaN                 NaN                NaN         NaN                 5.0            0.1         83.1
+69  NES-Single    Q3  kafka   burst2     303.0    1215.0     421.4    8972724           NaN                 NaN                NaN         NaN                 5.0          296.1        385.1
+70  NES-Single    Q3  kafka   steady     224.0     418.0     256.0    6945636           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+71  NES-Single    Q3  kafka  overall     293.0    1128.0     404.3   26508778           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+72  NES-Single    Q4  kafka   burst1     206.0     506.0     244.5     200046           NaN                 NaN                NaN         NaN                 0.0           -0.7         84.3
+73  NES-Single    Q4  kafka   burst2     208.0     414.0     238.2      52584           NaN                 NaN                NaN         NaN                 0.0          296.3        384.3
+74  NES-Single    Q4  kafka   steady     203.0     406.0     332.4     296111           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+75  NES-Single    Q4  kafka  overall     208.0     465.0     294.8     619432           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+76  NES-Single    Q5  kafka   burst1     203.0     576.0     248.6      21377           NaN                 NaN                NaN         NaN                 0.0            0.2         84.2
+77  NES-Single    Q5  kafka   burst2     198.0     426.0     229.8      19402           NaN                 NaN                NaN         NaN                25.0          295.2        384.2
+78  NES-Single    Q5  kafka   steady     200.0     390.0     436.5      36569           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+79  NES-Single    Q5  kafka  overall     199.0     414.0     319.5      86434           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+80    NES-Dist    Q1  datag   burst1       2.0       5.0       3.6    2824797           NaN                 NaN                NaN         NaN                 0.0            0.0         90.0
+81    NES-Dist    Q1  datag   burst2       1.0       2.0       1.5     854032           NaN                 NaN                NaN         NaN                 0.0          300.0        390.0
+82    NES-Dist    Q1  datag   steady       4.0       6.0       4.3    2763841           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+83    NES-Dist    Q1  datag  overall       2.0       6.0       3.9    7330947           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+84    NES-Dist    Q2  datag   burst1       2.0       5.0       3.9    2580748           NaN                 NaN                NaN         NaN                 0.0            0.0         90.0
+85    NES-Dist    Q2  datag   burst2       2.0       4.0       2.4    1724879           NaN                 NaN                NaN         NaN                 0.0          300.0        390.0
+86    NES-Dist    Q2  datag   steady       4.0       6.0       4.2    2118061           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+87    NES-Dist    Q2  datag  overall       2.0       6.0       3.6    7016881           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+88    NES-Dist    Q3  datag   burst1       6.0    1207.0     190.8    8870126           NaN                 NaN                NaN         NaN                 0.0            0.0         90.0
+89    NES-Dist    Q3  datag   burst2       3.0     218.0      30.9    8555027           NaN                 NaN                NaN         NaN                 0.0          300.0        390.0
+90    NES-Dist    Q3  datag   steady       6.0      11.0       7.5    7196267           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+91    NES-Dist    Q3  datag  overall       5.0     910.0      96.6   26444878           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+92    NES-Dist    Q4  datag   burst1       2.0       4.0       2.5     205347           NaN                 NaN                NaN         NaN                 0.0            0.0         90.0
+93    NES-Dist    Q4  datag   burst2       2.0       5.0       2.8      52959           NaN                 NaN                NaN         NaN                 0.0          300.0        390.0
+94    NES-Dist    Q4  datag   steady       8.0      15.0       9.9     278399           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+95    NES-Dist    Q4  datag  overall       5.0      13.0       6.7     618117           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+96    NES-Dist    Q5  datag   burst1       2.0       5.0       2.9      21819           NaN                 NaN                NaN         NaN                 0.0            0.0         90.0
+97    NES-Dist    Q5  datag   burst2       2.0       4.0       2.7      18717           NaN                 NaN                NaN         NaN                 5.0          300.0        390.0
+98    NES-Dist    Q5  datag   steady       8.0      13.0       8.3      36808           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+99    NES-Dist    Q5  datag  overall       4.0      12.0       5.9      86126           NaN                 NaN                NaN         NaN                 NaN            NaN          NaN
+         setup query      m  cpu_mean_m  cpu_peak_m  mem_mean_mib  mem_peak_mib  output_tuples
+3     F-Static    Q1  kafka      1481.0      2777.0        2134.0        2283.0      7341312.0
+7     F-Static    Q2  kafka      1351.0      2702.0        2147.0        2268.0      7034991.0
+11    F-Static    Q3  kafka      2132.0      3161.0        2804.0        2986.0     26479787.0
+15    F-Static    Q4  kafka      1503.0      3015.0        2277.0        2382.0       618912.0
+19    F-Static    Q5  kafka      1464.0      3233.0        2253.0        2388.0        86275.0
+23      F-Auto    Q1  datag      2435.0      6574.0        3083.0        4028.0      7617604.0
+27      F-Auto    Q1  kafka      2435.0      6574.0        3083.0        4028.0      7617604.0
+31      F-Auto    Q2  datag      1886.0      3759.0        1882.0        2257.0      7602783.0
+35      F-Auto    Q2  kafka      1886.0      3759.0        1882.0        2257.0      7602783.0
+39      F-Auto    Q3  datag      3572.0      7533.0        2404.0        4791.0     25842190.0
+43      F-Auto    Q3  kafka      3572.0      7533.0        2404.0        4791.0     25842190.0
+47      F-Auto    Q4  datag      2162.0      4077.0        1736.0        2366.0       664086.0
+51      F-Auto    Q4  kafka      2162.0      4077.0        1736.0        2366.0       664086.0
+55      F-Auto    Q5  datag      1662.0      3825.0        1494.0        2502.0        97990.0
+59      F-Auto    Q5  kafka      1662.0      3825.0        1494.0        2502.0        97990.0
+63  NES-Single    Q1  kafka      1267.0      2562.0         810.0        1079.0      7341407.0
+67  NES-Single    Q2  kafka      1280.0      3294.0           NaN           NaN      7034963.0
+71  NES-Single    Q3  kafka      1157.0      3081.0         323.0         349.0     26508778.0
+75  NES-Single    Q4  kafka      1074.0      2920.0         234.0         258.0       619432.0
+79  NES-Single    Q5  kafka      1077.0      2640.0         230.0         256.0        86434.0
+83    NES-Dist    Q1  datag      2308.0      4933.0        1072.0        1296.0      7330947.0
+87    NES-Dist    Q2  datag      2256.0      5394.0        1097.0        1326.0      7016881.0
+91    NES-Dist    Q3  datag      2343.0      6265.0        2394.0        2708.0     26444878.0
+95    NES-Dist    Q4  datag      1872.0      4432.0         709.0         740.0       618117.0
+99    NES-Dist    Q5  datag      1787.0      4350.0         712.0         740.0        86126.0
+         setup query      m    phase                                                                                                                                                                                      notes
+0     F-Static    Q1  kafka   burst1                                                                                                                                pendingRecords first reported at 45s, after burst start -2s
+2     F-Static    Q1  kafka   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end
+4     F-Static    Q2  kafka   burst1                                                                                                                                pendingRecords first reported at 44s, after burst start 22s
+6     F-Static    Q2  kafka   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end
+8     F-Static    Q3  kafka   burst1                                                                                                                                 pendingRecords first reported at 47s, after burst start 8s
+10    F-Static    Q3  kafka   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end
+12    F-Static    Q4  kafka   burst1                                                                                                                                pendingRecords first reported at 45s, after burst start 23s
+14    F-Static    Q4  kafka   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end
+16    F-Static    Q5  kafka   burst1                                                                                                                                pendingRecords first reported at 47s, after burst start 24s
+18    F-Static    Q5  kafka   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end
+20      F-Auto    Q1  datag   burst1                                                                                  backlog NA: pendingRecords incomplete after source scale-up (poller cached subtask ids, fixed 2026-10-12)
+21      F-Auto    Q1  datag   burst2                                                                                  backlog NA: pendingRecords incomplete after source scale-up (poller cached subtask ids, fixed 2026-10-12)
+22      F-Auto    Q1  datag   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end
+24      F-Auto    Q1  kafka   burst1                                                                                  backlog NA: pendingRecords incomplete after source scale-up (poller cached subtask ids, fixed 2026-10-12)
+25      F-Auto    Q1  kafka   burst2                                                                                  backlog NA: pendingRecords incomplete after source scale-up (poller cached subtask ids, fixed 2026-10-12)
+26      F-Auto    Q1  kafka   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end
+28      F-Auto    Q2  datag   burst1                                                                                  backlog NA: pendingRecords incomplete after source scale-up (poller cached subtask ids, fixed 2026-10-12)
+29      F-Auto    Q2  datag   burst2                                                                                  backlog NA: pendingRecords incomplete after source scale-up (poller cached subtask ids, fixed 2026-10-12)
+30      F-Auto    Q2  datag   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end
+32      F-Auto    Q2  kafka   burst1                                                                                  backlog NA: pendingRecords incomplete after source scale-up (poller cached subtask ids, fixed 2026-10-12)
+33      F-Auto    Q2  kafka   burst2                                                                                  backlog NA: pendingRecords incomplete after source scale-up (poller cached subtask ids, fixed 2026-10-12)
+34      F-Auto    Q2  kafka   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end
+36      F-Auto    Q3  datag   burst1    restart in burst+drain window: pendingRecords NA during restart, peak is the max of the values outside it (restart 54-142s); pendingRecords first reported at 47s, after burst start 0s
+37      F-Auto    Q3  datag   burst2                                                               restart in burst+drain window: pendingRecords NA during restart, peak is the max of the values outside it (restart 234-323s)
+38      F-Auto    Q3  datag   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end
+40      F-Auto    Q3  kafka   burst1   restart in burst+drain window: pendingRecords NA during restart, peak is the max of the values outside it (restart 54-142s); pendingRecords first reported at 47s, after burst start 25s
+41      F-Auto    Q3  kafka   burst2                                                               restart in burst+drain window: pendingRecords NA during restart, peak is the max of the values outside it (restart 234-323s)
+42      F-Auto    Q3  kafka   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end
+44      F-Auto    Q4  datag   burst1   restart in burst+drain window: pendingRecords NA during restart, peak is the max of the values outside it (restart 100-175s); pendingRecords first reported at 46s, after burst start 0s
+45      F-Auto    Q4  datag   burst2                                                               restart in burst+drain window: pendingRecords NA during restart, peak is the max of the values outside it (restart 313-390s)
+46      F-Auto    Q4  datag   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end
+48      F-Auto    Q4  kafka   burst1  restart in burst+drain window: pendingRecords NA during restart, peak is the max of the values outside it (restart 100-175s); pendingRecords first reported at 46s, after burst start 24s
+49      F-Auto    Q4  kafka   burst2                                                               restart in burst+drain window: pendingRecords NA during restart, peak is the max of the values outside it (restart 313-390s)
+50      F-Auto    Q4  kafka   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end
+52      F-Auto    Q5  datag   burst1   restart in burst+drain window: pendingRecords NA during restart, peak is the max of the values outside it (restart 101-179s); pendingRecords first reported at 47s, after burst start 0s
+53      F-Auto    Q5  datag   burst2                                                               restart in burst+drain window: pendingRecords NA during restart, peak is the max of the values outside it (restart 316-389s)
+54      F-Auto    Q5  datag   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end
+56      F-Auto    Q5  kafka   burst1  restart in burst+drain window: pendingRecords NA during restart, peak is the max of the values outside it (restart 101-179s); pendingRecords first reported at 47s, after burst start 16s
+57      F-Auto    Q5  kafka   burst2                                                               restart in burst+drain window: pendingRecords NA during restart, peak is the max of the values outside it (restart 316-389s)
+58      F-Auto    Q5  kafka   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end
+60  NES-Single    Q1  kafka   burst1                                                                            backlog NA: no engine pendingRecords; broker lag belongs to the kafka-tcp-bridge consumer group, not the engine
+61  NES-Single    Q1  kafka   burst2                                                                            backlog NA: no engine pendingRecords; broker lag belongs to the kafka-tcp-bridge consumer group, not the engine
+62  NES-Single    Q1  kafka   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end
+64  NES-Single    Q2  kafka   burst1                                                                            backlog NA: no engine pendingRecords; broker lag belongs to the kafka-tcp-bridge consumer group, not the engine
+65  NES-Single    Q2  kafka   burst2                                                                            backlog NA: no engine pendingRecords; broker lag belongs to the kafka-tcp-bridge consumer group, not the engine
+66  NES-Single    Q2  kafka   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end
+67  NES-Single    Q2  kafka  overall                                                                                                                memory NA: worker started warm (heap of an earlier query), not attributable
+68  NES-Single    Q3  kafka   burst1                                                                            backlog NA: no engine pendingRecords; broker lag belongs to the kafka-tcp-bridge consumer group, not the engine
+69  NES-Single    Q3  kafka   burst2                                                                            backlog NA: no engine pendingRecords; broker lag belongs to the kafka-tcp-bridge consumer group, not the engine
+70  NES-Single    Q3  kafka   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end
+71  NES-Single    Q3  kafka  overall                               13 torn latency lines rejected by load_latency; memory from fresh-worker supplement benchmark_results/NES-Single_fresh-worker_Q3-Q5/Q3TumblingWindowMapSPS30
+72  NES-Single    Q4  kafka   burst1                                                                            backlog NA: no engine pendingRecords; broker lag belongs to the kafka-tcp-bridge consumer group, not the engine
+73  NES-Single    Q4  kafka   burst2                                                                            backlog NA: no engine pendingRecords; broker lag belongs to the kafka-tcp-bridge consumer group, not the engine
+74  NES-Single    Q4  kafka   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end
+76  NES-Single    Q5  kafka   burst1                                                                            backlog NA: no engine pendingRecords; broker lag belongs to the kafka-tcp-bridge consumer group, not the engine
+77  NES-Single    Q5  kafka   burst2                                                                            backlog NA: no engine pendingRecords; broker lag belongs to the kafka-tcp-bridge consumer group, not the engine
+78  NES-Single    Q5  kafka   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end
+79  NES-Single    Q5  kafka  overall                                                                   memory from fresh-worker supplement benchmark_results/NES-Single_fresh-worker_Q3-Q5/Q5SlidingWindowExtendedAverageFilter
+80    NES-Dist    Q1  datag   burst1                                                                                                                                                      backlog NA: no Kafka in this topology
+81    NES-Dist    Q1  datag   burst2                                                                                                                                                      backlog NA: no Kafka in this topology
+82    NES-Dist    Q1  datag   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end
+84    NES-Dist    Q2  datag   burst1                                                                                                                                                      backlog NA: no Kafka in this topology
+85    NES-Dist    Q2  datag   burst2                                                                                                                                                      backlog NA: no Kafka in this topology
+86    NES-Dist    Q2  datag   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end
+88    NES-Dist    Q3  datag   burst1                                                                                                                                                      backlog NA: no Kafka in this topology
+89    NES-Dist    Q3  datag   burst2                                                                                                                                                      backlog NA: no Kafka in this topology
+90    NES-Dist    Q3  datag   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end
+91    NES-Dist    Q3  datag  overall                                                                                                                                              1 torn latency lines rejected by load_latency
+92    NES-Dist    Q4  datag   burst1                                                                                                                                                      backlog NA: no Kafka in this topology
+93    NES-Dist    Q4  datag   burst2                                                                                                                                                      backlog NA: no Kafka in this topology
+94    NES-Dist    Q4  datag   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end
+96    NES-Dist    Q5  datag   burst1                                                                                                                                                      backlog NA: no Kafka in this topology
+97    NES-Dist    Q5  datag   burst2                                                                                                                                                      backlog NA: no Kafka in this topology
+98    NES-Dist    Q5  datag   steady                                                                                                                        steady_state_latency(): baseline-produced, >=30 s after a burst end

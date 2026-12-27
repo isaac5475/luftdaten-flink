@@ -1,0 +1,27 @@
+- [Thesis overview](thesis_overview.md) — RQ, gap filled, related work for the edge-vs-cloud bursty-workload thesis
+- [System architecture](system_architecture.md) — Flink/K8s cloud side vs NebulaStream k8s/Containernet edge side (k8s edge now has a working pipeline)
+- [Datagen burst semantics](datagen_burst_semantics.md) — VERIFIED meaning of data_rate/period/fraction/distribution + the 120s silent-tail defect (earlier version of this note was wrong)
+- [Benchmark harness fixes (2026-07-30)](benchmark_harness_fixes_2026_07_30.md) — which archived results are invalid (all autoscaler-ON runs), the numbers worth quoting, and every harness change
+- [Dataset: SPS30](dataset_sps30.md) — Luftdaten SPS30 dataset schema, preprocessing, replay-compresses-event-time
+- [Empirical findings](empirical_findings.md) — 7 citable thesis results so far (autoscaler blind spots, elasticity ceiling, etc.)
+- [Flink/autoscaler gotchas](flink_autoscaler_gotchas.md) — consumer-group-ID, checkpoint storage, watermark bugs (fixed but reintroducible)
+- [Nebula pipeline gotchas](nebula_pipeline_gotchas.md) — NS benchmark-script bugs found via live testing (bridge sync, rollout timeouts, rtracker race, Q5 unresolved)
+- [Environment gotchas](environment_gotchas.md) — cloud-40 server quirks (Minikube DinD memory, BuildKit hangs, flock) + standing run invariants
+- [Open items (2026-07-29 snapshot)](open_items.md) — TODOs incl. NS/nebula Q5 latency-data issue; flink checkpoint-timeout, stateless-vs-last-state decision
+- [Collaboration feedback](feedback_collaboration.md) — verify deploys before theorizing; don't remove deliberate design choices unasked; trust Murat's parallel live testing
+- [Benchmark infrastructure sync (2026-07-29)](benchmark_sync.md) — run.sh timing metadata, run_all_queries.sh, analyze_all_results.py synced from NebulaStreamBenchmarking
+- [Benchmark analysis (2026-07-29)](benchmark_analysis_2026_07_29.md) — Current dual-pipeline topology, metadata improvements, open Q5 issue, reproducibility checklist
+- [Latency plots: use log scale](feedback_latency_log_scale.md) — always plot latency y-axis on log scale in latency reports
+- [Kafka bridge architecture](kafka_bridge_architecture.md) — full kafka-tcp-bridge design/lifecycle/multi-query fan-out + threats-to-validity for the thesis implementation chapter
+- [NES/Flink query parity](nes_flink_query_parity.md) — Q1/Q2 match; Q3/Q4/Q5 gap = Flink drops late records (watermark after source), proven vs CSV ground truth 2026-10-28
+- [NES worker pod reuse](nes_worker_pod_reuse.md) — one worker process served four queries per suite until 2026-09-09; per-query memory before that is not attributable
+- [rtracker torn lines](rtracker_torn_lines.md) — two bad lines in 26.5M destroyed a query's reported mean; validate timestamps, not just the arithmetic
+- [Flink multi-query mode](flink_multiquery_mode.md) — session-cluster concurrent Q1-Q5 design, verified behaviour, teardown/isolation/analysis traps (2026-09-29)
+- [pendingRecords subtask cache](pending_records_subtask_cache.md) — F-Auto pendingRecords sums only source subtasks 0-1 after scale-up (~2/N of backlog); restore is from latest checkpoint
+- [Thesis runs](thesis_runs.md) — F-Static/F-Auto/NES-Single/NES-Dist dirs after the 2026-10-12 rename, NES-Dist composition, junk list pointer
+- [CPU mean pools JM+TM pods](cpu_mean_pooled_pods.md) — fixed 2026-10-31; pre-fix thesis CPU numbers wrong (Flink ~2x, NES-Dist ~4x low)
+- [Thesis text revision progress](thesis_text_revision.md) — which results sections are reviewed post-watermark-fix; F-Auto Q3/Q5 need full rewrite; NES sections untouched
+- [NES-Dist Q3 generator lateness](nes_dist_q3_generator_lateness.md) — Q3 burst 1 generators 2/3 up to 1.8 s behind (hidden from latency); NES-Single bridge lag tiny
+- [Thesis writing: points, not prose](feedback_thesis_writing.md) — for thesis sections give what-to-write points + numbers + caveats, never drafted LaTeX
+- [Broker lag F-Static vs F-Auto](broker_lag_static_vs_auto.md) — 2026-11-16 per-burst broker peaks; commit sawtooth floor ~3-4.5M; 20260801 Q1 burst-3 = split burst
+- [Pairwise comparisons (2026-11-17/18)](pairwise_comparisons.md) — comparisons/ folder; t0 = first record; in-burst pacing not flat; F-Auto Q3 4.68M never emitted; NES-Dist loses each generator's last 2 s
