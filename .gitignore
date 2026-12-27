@@ -21,3 +21,11 @@ benchmark_results*
 plots/
 .claude/
 __pycache__/
+
+# run.sh writes these to the repo root when RUN_DIR is unset (copies live in each run dir)
+/config_snapshot/
+/run_metadata/
+
+# comparisons/ inputs extracted from benchmark_results (small; the figures are built from them)
+!comparisons/data/
+!comparisons/data/*.csv
