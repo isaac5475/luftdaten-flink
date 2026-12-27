@@ -37,6 +37,7 @@ import argparse
 import json
 import re
 import sys
+import warnings
 from pathlib import Path
 
 import matplotlib
@@ -56,12 +57,13 @@ try:
     from analyze_all_results import load_input_curve, rate_series  # noqa: E402
 except ImportError:
     from benchmark_analysis import load_input_curve, rate_series  # noqa: E402
+import thesis_figstyle as fs  # noqa: E402
 
-INK = "#0b0b0b"
-INK_MUTED = "#52514e"
-GRID = "#d8d7d2"
+INK = fs.INK
+INK_MUTED = fs.INK_MUTED
+GRID = fs.GRID
 BAND = "#c9d6ea"
-SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4"]
+SERIES = fs.SERIES
 MARKERS = ["o", "s", "^", "D", "v"]
 
 # Pods whose memory belongs to the engine under test. Everything else in the
@@ -140,10 +142,18 @@ def metadata(qdir):
 
 
 def resample(x, y, grid):
-    """Onto a common elapsed-time grid so runs of unequal length can be stacked."""
+    """Onto a common elapsed-time grid so runs of unequal length can be stacked.
+
+    Grid points inside a sampling gap (a job restart: no REST metrics, no
+    metrics-server samples for the old pod) stay NaN rather than being
+    interpolated across -- the same rule as the per-query timelines, with
+    each series' own median interval as the yardstick.
+    """
     if len(x) < 2:
         return np.full(len(grid), np.nan)
-    return np.interp(grid, x, y, left=np.nan, right=np.nan)
+    out = np.interp(grid, x, y, left=np.nan, right=np.nan)
+    out[fs.gap_mask(x, grid)] = np.nan
+    return out
 
 
 def offered_total(qdir):
@@ -244,22 +254,23 @@ def draw_offered(ax, curves, grid):
     lo, mid, hi = envelope(curves, grid)
     ax.fill_between(grid, lo, hi, color=BAND, linewidth=0,
                     label=f"min-max across {len(curves)} runs")
-    ax.plot(grid, mid, color=INK_MUTED, linewidth=1.3,
+    ax.plot(grid, mid, color=fs.C_OFFERED, linewidth=fs.LW_DATA,
             label="mean, from broker offsets")
     # Headroom so the legend never sits on the burst peak, which is the one
     # value a reader takes off this panel.
-    ax.set_ylim(0, float(np.nanmax(hi)) * 1.42)
-    ax.set_ylabel("offered\nrec/s", color=INK_MUTED, fontsize=8)
+    ax.set_ylim(0, float(np.nanmax(hi)) * 1.05)
+    fs.style_axis(ax, fs.Y_RATE, fs.OFFERED_TITLE)
     ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(
         lambda v, _: f"{v/1000:,.0f}k" if v >= 1000 else f"{v:,.0f}"))
-    ax.legend(fontsize=7, frameon=False, labelcolor=INK_MUTED,
-              loc="upper right", ncol=2)
+    fs.legend_top(ax, ncol=2)
 
 
 def envelope(curves, grid):
     """min / mean / max across runs at each grid point."""
     stack = np.vstack([resample(x, y, grid) for x, y in curves])
-    with np.errstate(all="ignore"):
+    # Grid points where every run is in a gap are NaN by design.
+    with np.errstate(all="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
         return (np.nanmin(stack, axis=0), np.nanmean(stack, axis=0),
                 np.nanmax(stack, axis=0))
 
@@ -312,6 +323,7 @@ def main():
     ap.add_argument("--height-in", type=float, default=4.2)
     ap.add_argument("--title", default=None)
     args = ap.parse_args()
+    fs.apply()
 
     suite = Path(args.suite)
     qdirs = sorted(d for d in suite.iterdir() if d.is_dir() and d.name.startswith("Q"))
@@ -342,8 +354,8 @@ def main():
     span = max(float(span), 60.0)
     grid = np.linspace(0, span, 400)
 
-    figsize = ((args.width_pt / 72.27, args.height_in) if args.width_pt
-               else (9, args.height_in))
+    figsize = ((args.width_pt / 72.27) if args.width_pt else fs.TEXTWIDTH_IN,
+               args.height_in)
     # NebulaStream has no rescaling and the harness records no parallelism, so
     # that panel is dropped rather than drawn empty; the figure is then two
     # panels and the same script still serves both systems.
@@ -382,7 +394,8 @@ def main():
         if not curves:
             continue
         stack = np.vstack([resample(x, y, grid) for x, y in curves])
-        with np.errstate(all="ignore"):
+        with np.errstate(all="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
             lo, hi = np.nanmin(stack, axis=0), np.nanmax(stack, axis=0)
         # source and window both sit at 2 here and would draw one on top of the
         # other; the dash pattern is what keeps a constant-parallelism panel
@@ -396,19 +409,18 @@ def main():
         # other, so compare only where both are defined.
         both = ~(np.isnan(lo) | np.isnan(hi))
         if both.any() and np.allclose(lo[both], hi[both]):
-            ax_par.step(grid, hi, where="post", color=c, linewidth=1.4,
+            ax_par.step(grid, hi, where="post", color=c, linewidth=fs.LW_DATA,
                         dashes=dash, label=label)
         else:
             ax_par.fill_between(grid, lo, hi, color=c, alpha=0.25, step="post",
                                 linewidth=0)
-            ax_par.step(grid, hi, where="post", color=c, linewidth=1.4,
+            ax_par.step(grid, hi, where="post", color=c, linewidth=fs.LW_DATA,
                         dashes=dash, label=f"{label}, min-max")
     if has_par:
-        ax_par.set_ylabel("applied\nparallelism", color=INK_MUTED, fontsize=8)
-        ax_par.yaxis.set_major_locator(matplotlib.ticker.MaxNLocator(integer=True))
+        fs.style_axis(ax_par, "parallelism", "Applied parallelism per vertex")
+        ax_par.yaxis.set_major_locator(matplotlib.ticker.MaxNLocator(nbins=3, integer=True))
         ax_par.set_ylim(0, max(3, ax_par.get_ylim()[1]))
-        ax_par.legend(fontsize=7, frameon=False, labelcolor=INK_MUTED,
-                      loc="upper left", ncol=3)
+        fs.legend_top(ax_par, ncol=3)
 
     # --- memory per pod role ------------------------------------------------
     roles = sorted({r for res in resources.values() if res is not None
@@ -429,35 +441,22 @@ def main():
         lo, mid, hi = envelope(curves, grid)
         c = SERIES[j]
         ax_mem.fill_between(grid, lo, hi, color=c, alpha=0.22, linewidth=0)
-        ax_mem.plot(grid, mid, color=c, linewidth=1.4,
+        ax_mem.plot(grid, mid, color=c, linewidth=fs.LW_DATA,
                     marker=MARKERS[j], markersize=3.5,
                     markevery=(j * 8, 40), markeredgewidth=0, label=role)
-    ax_mem.set_ylabel("memory (Mi)", color=INK_MUTED, fontsize=8)
+    fs.style_axis(ax_mem, fs.Y_MEM, "Memory per pod role (min-max across the suite's runs)")
     ax_mem.set_ylim(bottom=0)
-    ax_mem.set_xlabel("seconds since the generator started producing", color=INK_MUTED, fontsize=8)
-    ax_mem.legend(fontsize=7, frameon=False, labelcolor=INK_MUTED,
-                  loc="lower right", ncol=2)
+    ax_mem.set_xlabel(fs.X_LABEL, color=INK_MUTED, fontsize=fs.BASE_PT)
+    fs.legend_top(ax_mem, ncol=2)
 
     axes_all = [a for a in (ax_load, ax_par, ax_mem) if a is not None]
-    for ax in axes_all:
-        ax.grid(True, color=GRID, linewidth=0.5, alpha=0.9)
-        ax.set_axisbelow(True)
-        for sp in ("top", "right"):
-            ax.spines[sp].set_visible(False)
-        for sp in ("left", "bottom"):
-            ax.spines[sp].set_color(GRID)
-        ax.tick_params(colors=INK_MUTED, labelsize=7)
     axes_all[0].set_xlim(0, span)
 
     if args.title:
-        axes_all[0].set_title(args.title, color=INK, fontsize=9, loc="left", pad=4)
+        fig.suptitle(args.title, color=INK, fontsize=fs.BASE_PT, x=0.01, ha="left")
 
-    fig.tight_layout()
-    if args.width_pt:
-        fig.savefig(args.output, dpi=300, facecolor=fig.get_facecolor())
-    else:
-        fig.savefig(args.output, dpi=300, bbox_inches="tight",
-                    facecolor=fig.get_facecolor())
+    fig.tight_layout(h_pad=0.6)
+    fs.save(fig, args.output)
     print(f"wrote {args.output} ({figsize[0]:.3f} x {figsize[1]:.3f} in)")
 
 

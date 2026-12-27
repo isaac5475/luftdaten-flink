@@ -66,11 +66,13 @@ import matplotlib.pyplot as plt
 import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import thesis_figstyle as fs  # noqa: E402
 from plot_benchmark_timeline import (  # noqa: E402
     GRID,
     INK,
     INK_MUTED,
     IDLE_BAND,
+    ROLE_ABBREV,
     ROLE_CPU_REQUEST_M,
     ROLE_ORDER,
     SERIES,
@@ -78,16 +80,24 @@ from plot_benchmark_timeline import (  # noqa: E402
     find_latency_path,
     find_timeline_path,
     idle_spans,
+    in_spans,
+    kafka_totals,
+    pending_incomplete,
     load_backpressure,
     load_input_curve,
     load_latency,
     load_pending,
     load_resources,
-    load_restart_events,
+    load_job_events,
+    load_parallelism,
     newest,
     pod_role,
     production_anchor,
+    rest_running_view,
+    restart_intervals,
     role_sorted,
+    run_window,
+    running_events,
     style_axis,
     vertex_role,
 )
@@ -134,10 +144,36 @@ class Query:
         self.pending = load_pending(newest(os.path.join(run_dir, "throughput_*.csv")))
         self.bp = load_backpressure(newest(os.path.join(run_dir, "backpressure_*.csv")))
         self.res = load_resources(newest(os.path.join(run_dir, "resources_*.csv")), pod_prefixes)
-        self.restarts = load_restart_events(timeline)
+        start, end = run_window(run_dir)
+        events = load_job_events(timeline, start, end)
+        self.restarts = running_events(events)
         self.lat = load_latency(latency, bucket_seconds)
         if self.lat.empty:
             sys.exit(f"error: no parseable latency lines in {latency}")
+        par = load_parallelism(newest(os.path.join(run_dir, "parallelism_*.csv")))
+        data_end = max(f["ts"].max() for f in (self.rate, self.pending, self.bp, self.res,
+                                               self.lat, par) if not f.empty)
+        self.intervals = restart_intervals(events, run_end=data_end)
+        for iv in self.intervals:
+            if iv["open"]:
+                _, back = rest_running_view(par, iv["start"])
+                if back is not None:
+                    iv["end"], iv["open"] = back, False
+        # Where pendingRecords summed only some source subtasks (autoscaler
+        # scale-ups, runs before the poller fix) or did not exist (restarts),
+        # the broker-side lag is drawn instead, as in the per-query timeline.
+        bad_polls, bad_spans = pending_incomplete(run_dir, par)
+        if not self.pending.empty and not bad_polls.empty:
+            src = self.pending["vertex_name"].astype(str).str.startswith("Source")
+            self.pending = self.pending[~(src & self.pending["ts"].isin(set(bad_polls["ts"])))]
+        spans = bad_spans + [(iv["start"], iv["end"]) for iv in self.intervals]
+        self.broker_lag = pd.DataFrame()
+        if spans and not self.pending.empty:
+            kt = kafka_totals(timeline)
+            if not kt.empty:
+                keep = in_spans(kt["ts"], spans)
+                keep = keep | keep.shift(1, fill_value=False) | keep.shift(-1, fill_value=False)
+                self.broker_lag = kt[keep]
 
         if self.t0 is None:
             # Without the generator anchor the runs cannot be put on a common
@@ -166,8 +202,14 @@ class Query:
 
 
 def plot_line(ax, x, y, colour, marker, offset, dashed=False, label=None,
-              every=12, linewidth=1.6):
-    """One series, with sparse markers offset so coincident curves stay legible."""
+              every=12, linewidth=fs.LW_DATA):
+    """One series, with sparse markers offset so coincident curves stay legible.
+
+    The line breaks wherever the series' own sampling stops for longer than
+    fs.GAP_FACTOR x its median interval (a job restart), instead of drawing a
+    straight segment across the hole.
+    """
+    x, y = fs.break_gaps(x, y)
     ax.plot(
         x, y,
         color=colour,
@@ -175,7 +217,7 @@ def plot_line(ax, x, y, colour, marker, offset, dashed=False, label=None,
         linestyle="--" if dashed else "-",
         alpha=0.9 if dashed else 1.0,
         marker=marker,
-        markersize=4.5,
+        markersize=3,
         markevery=(offset, every),
         markeredgewidth=0,
         label=label,
@@ -210,6 +252,7 @@ def main():
         help="comma-separated pod-name prefixes kept in the CPU panel",
     )
     args = ap.parse_args()
+    fs.apply()
 
     wanted = [p.strip() for p in args.panels.split(",") if p.strip()]
     unknown = [p for p in wanted if p not in PANELS]
@@ -224,7 +267,9 @@ def main():
 
     have = {
         "input": any(not q.rate.empty for q in queries),
-        "backlog": any(not (q.pending.empty and q.lag.empty) for q in queries),
+        # The panel draws source pendingRecords only, so broker lag alone (a
+        # NebulaStream run has no pendingRecords) would leave it empty.
+        "backlog": any(not q.pending.empty for q in queries),
         "backpressure": any(not q.bp.empty for q in queries),
         "cpu": any(not q.res.empty for q in queries),
         "latency": True,
@@ -238,13 +283,7 @@ def main():
     # queries, the end-of-stream flush an hour of event time after the last
     # input. Giving it extra height keeps the body of the curve legible instead
     # of squashed against the bottom by an outlier in the drain.
-    weights = [1.6 if name == "latency" else 1.0 for name in active]
-    fig, axes = plt.subplots(
-        len(active), 1, figsize=(13, 2.6 * sum(weights)), sharex=True,
-        facecolor="white", gridspec_kw={"height_ratios": weights},
-    )
-    if len(active) == 1:
-        axes = [axes]
+    fig, axes = fs.timeline_figure(len(active), latency_last=active[-1] == "latency")
     ax_by = dict(zip(active, axes))
 
     # Shaded band: only where EVERY query's generator has stopped. The runs are
@@ -264,16 +303,27 @@ def main():
 
     restart_secs = sorted({round(q.secs(pd.Series([r])).iloc[0]) for q in queries for r in q.restarts})
 
+    # Each query restarts at its own times, so each gets its own band, hatched
+    # in the query's colour: a Q4 restart explains a hole in the Q4 lines only.
+    hatches = ["////", "\\\\\\\\", "xxxx", "...."]
+
     def decorate(ax, first=False):
         if band:
             ax.axvspan(*band, color=IDLE_BAND, zorder=0,
-                       label="all generators finished — drain" if first else None)
+                       label="all generators finished (drain)" if first else None)
+        for k, q in enumerate(queries):
+            for i, iv in enumerate(q.intervals):
+                a, b = (q.secs(pd.Series([iv["start"], iv["end"]]))).tolist()
+                ax.axvspan(a, b, facecolor=fs.RESTART_BAND, edgecolor=q.colour,
+                           hatch=hatches[k % len(hatches)], linewidth=0, alpha=0.6, zorder=0,
+                           label=(f"{q.label} {fs.RESTART_LABEL}"
+                                  if (first and i == 0) else None))
         for i, x in enumerate(restart_secs):
-            ax.axvline(x, color=INK_MUTED, linestyle=":", linewidth=1.1, alpha=0.8, zorder=1,
-                       label="job reached RUNNING" if (first and i == 0) else None)
+            ax.axvline(x, color=INK_MUTED, linestyle=":", linewidth=fs.LW_REFERENCE, alpha=0.8, zorder=1,
+                       label="job RUNNING" if (first and i == 0) else None)
 
-    def legend(ax, ncol=2, loc="upper right"):
-        ax.legend(fontsize=7.5, loc=loc, frameon=False, ncol=ncol, labelcolor=INK_MUTED)
+    def legend(ax, ncol=2, handles=None, labels=None):
+        fs.legend_top(ax, ncol, handles=handles, labels=labels)
 
     # 1 — input rate. Both curves are drawn even though the suite offers every
     #     query the same load (0.004% spread): showing them coincide is the
@@ -285,12 +335,14 @@ def main():
             if q.rate.empty:
                 continue
             plot_line(ax, q.secs(q.rate["ts"]), q.rate["rate"], q.colour, "o", q.offset,
-                      label=f"{q.label} — produced into Kafka (10s mean)", every=10, linewidth=1.7)
+                      label=f"{q.label} produced into Kafka (10s mean)", every=10)
         dm = next((q.design_mean() for q in queries if q.design_mean()), None)
         if dm:
-            ax.axhline(dm, color=INK_MUTED, linestyle="--", linewidth=1.1,
+            ax.axhline(dm, color=fs.C_REFERENCE, linestyle="--", linewidth=fs.LW_REFERENCE,
                        label=f"configured mean {dm:,.0f} rec/s")
-        style_axis(ax, "records / s", "Input rate — the load each query received")
+        ax.set_ylim(bottom=0)
+        style_axis(ax, fs.Y_RATE, fs.OFFERED_TITLE)
+        fs.compact_numbers(ax)
         legend(ax)
 
     # 2 — backlog
@@ -299,17 +351,22 @@ def main():
         decorate(ax)
         peak = 0.0
         for q in queries:
+            if not q.broker_lag.empty:
+                peak = max(peak, float(q.broker_lag["lag"].max()))
+                plot_line(ax, q.secs(q.broker_lag["ts"]), q.broker_lag["lag"], q.colour, "o",
+                          q.offset, dashed=True, every=8, linewidth=fs.LW_SECONDARY,
+                          label=f"{q.label} broker lag")
             if q.pending.empty:
                 continue
             for role, vertex, group in role_sorted(q.pending):
                 peak = max(peak, float(group["pending"].max()))
                 plot_line(ax, q.secs(group["ts"]), group["pending"], q.colour,
                           VERTEX_MARKER[role], q.offset,
-                          label=f"{q.label} — pendingRecords ({role})", every=8, linewidth=1.7)
+                          label=f"{q.label} pendingRecords ({role})", every=8)
         lt = args.backlog_linthresh
         if lt > 0 and peak > 10 * lt:
             ax.set_yscale("symlog", linthresh=lt)
-            ax.set_ylim(0, peak * 2)
+            ax.set_ylim(0, peak * 1.2)
             # Explicit decade ticks. The default symlog locator also emits minor
             # ticks inside the LINEAR segment, which puts a 10^2 label right
             # next to the 0 label and reads as a broken log axis.
@@ -320,10 +377,17 @@ def main():
                 v *= 10
             ax.set_yticks(ticks)
             ax.minorticks_off()
-            unit = f"records (symlog: linear 0-{lt:,.0f})"
+            unit = "records (symlog)"
+            title = (f"Backlog — pendingRecords (solid), broker lag (dashed); symlog, "
+                     f"linear below {lt:,.0f}"
+                     if any(not q.broker_lag.empty for q in queries) else
+                     f"Backlog — source pendingRecords (symlog axis, linear below {lt:,.0f})")
         else:
-            unit = "records"
-        style_axis(ax, unit, "Backlog — source pendingRecords (true backlog)")
+            unit = fs.Y_RECORDS
+            title = ("Backlog — pendingRecords (solid), broker lag (dashed)"
+                     if any(not q.broker_lag.empty for q in queries)
+                     else "Backlog — source pendingRecords (true backlog)")
+        style_axis(ax, unit, title)
         legend(ax)
 
     # 3 — busy / backpressure
@@ -349,24 +413,32 @@ def main():
             for role, vertex, group in role_sorted(q.bp):
                 x = q.secs(group["ts"])
                 plot_line(ax, x, group["busy_pct"], q.colour, VERTEX_MARKER[role], q.offset,
-                          dashed=True, label=f"{q.label} busy — {role}", every=8, linewidth=1.4)
+                          dashed=True, label=f"{q.label} busy — {role}", every=8,
+                          linewidth=fs.LW_SECONDARY)
                 entries += 1
                 if show_bp:
                     plot_line(ax, x, group["backpressure_pct"], q.colour, VERTEX_MARKER[role],
-                              q.offset, label=f"{q.label} backpressured — {role}", every=8,
-                              linewidth=1.7)
+                              q.offset, label=f"{q.label} backpressured — {role}", every=8)
                     entries += 1
         if show_bp:
             title = "Busy (dashed) and backpressured (solid) time per vertex"
         else:
             measured = ", ".join(f"{k} \u2264 {v:.1f}%" for k, v in peaks.items())
-            title = ("Busy time per vertex — backpressure never plotted: it stays at "
-                     f"{measured} across every vertex for the whole run")
-        legend_rows = math.ceil(entries / 3)
-        ax.set_ylim(-4, 100 + 15 * legend_rows)
-        ax.set_yticks([0, 20, 40, 60, 80, 100])
-        style_axis(ax, "% of wall time", title)
-        legend(ax, ncol=3)
+            measured = ", ".join(f"{k} {v:.1f}%" for k, v in peaks.items())
+            title = f"Busy time per vertex (max backpressure: {measured})"
+        ax.set_ylim(-4, 104)
+        ax.set_yticks([0, 50, 100])
+        style_axis(ax, fs.Y_PCT, title)
+        # Key: query by colour, vertex by marker -- five entries instead of
+        # one per (query, vertex, metric).
+        roles = [r for r in VERTEX_MARKER if any(
+            not q.bp.empty and (q.bp["vertex_name"].map(vertex_role) == r).any()
+            for q in queries)]
+        handles = [plt.Line2D([], [], color=q.colour, linewidth=fs.LW_DATA) for q in queries]
+        handles += [plt.Line2D([], [], color=INK_MUTED, linestyle="none",
+                               marker=VERTEX_MARKER[r], markersize=3.5) for r in roles]
+        labels = [q.label for q in queries] + roles
+        legend(ax, ncol=len(labels), handles=handles, labels=labels)
 
     # 4 — CPU per pod role. Per ROLE rather than per pod: two queries x two pods
     #     is already four lines, and the pod's replicaset-hash name carries
@@ -394,20 +466,18 @@ def main():
                 g = g.groupby("ts", as_index=False)["cpu_m"].sum()
                 top = max(top, float(g["cpu_m"].max()))
                 plot_line(ax, q.secs(g["ts"]), g["cpu_m"], q.colour, pod_marker[role], q.offset,
-                          dashed=(role != engine), label=f"{q.label} — {role}",
-                          every=6, linewidth=1.7)
+                          dashed=(role != engine), label=f"{q.label} {role}",
+                          every=6)
         drawn = []
         for role in present:
             req = ROLE_CPU_REQUEST_M.get(role)
             if req and any(not q.res.empty and (q.res["role"] == role).any() for q in queries):
-                ax.axhline(req, color=INK_MUTED, linestyle="--", linewidth=1.1,
-                           label=f"{role} request ({req:,.0f}m)")
+                ax.axhline(req, color=fs.C_REFERENCE, linestyle="--", linewidth=fs.LW_REFERENCE,
+                           label=f"{ROLE_ABBREV.get(role, role)} request {req:,.0f}m")
                 drawn.append(req)
-        rows = math.ceil((len(present) * len(queries) + len(drawn)) / 2)
-        ax.set_ylim(0, max([top] + drawn or [1.0]) * (1.12 + 0.10 * rows))
-        style_axis(ax, "millicores",
-                   "CPU per pod role — metrics-server refreshes ~every 50s, so this is a ~50s average")
-        legend(ax)
+        ax.set_ylim(0, max([top] + drawn or [1.0]) * 1.05)
+        style_axis(ax, fs.Y_CPU, "CPU per pod role (metrics-server ~50s average)")
+        legend(ax, ncol=3)
 
     # 5 — latency
     if "latency" in ax_by:
@@ -416,25 +486,30 @@ def main():
         for q in queries:
             x = q.secs(q.lat["ts"])
             plot_line(ax, x, q.lat["p50"], q.colour, "o", q.offset,
-                      label=f"{q.label} — p50", every=8, linewidth=1.7)
+                      label=f"{q.label} p50", every=8)
             plot_line(ax, x, q.lat["p95"], q.colour, "^", q.offset,
-                      dashed=True, label=f"{q.label} — p95", every=8, linewidth=1.4)
+                      dashed=True, label=f"{q.label} p95", every=8)
         ax.set_yscale("log")
-        style_axis(ax, "latency (ms, log scale)",
-                   f"End-to-end latency, {args.bucket_seconds}s buckets — "
-                   "gaps are real: no records arrived there")
-        legend(ax)
+        style_axis(ax, fs.Y_LATENCY,
+                   f"End-to-end latency, {args.bucket_seconds}s buckets (gaps: no records arrived)")
+        legend(ax, ncol=4)
 
-    axes[-1].set_xlabel("time since generator started producing (s)", color=INK_MUTED, fontsize=9)
-    title = args.title or " vs ".join(q.label for q in queries)
-    fig.suptitle(title, color=INK, fontsize=12, x=0.01, ha="left", y=0.997)
-    fig.tight_layout(rect=(0, 0, 1, 0.985))
-    fig.savefig(args.output, dpi=150, facecolor="white")
+    axes[-1].set_xlabel(fs.X_LABEL, color=INK_MUTED, fontsize=fs.BASE_PT)
+    if args.title:
+        fig.suptitle(args.title, color=INK, fontsize=fs.BASE_PT, x=0.01, ha="left", y=0.997)
+        fig.tight_layout(rect=(0, 0, 1, 0.985))
+    else:
+        fig.tight_layout(h_pad=0.6)
+    fs.save(fig, args.output)
     print(f"Saved to {args.output}")
     for q in queries:
         print(f"  {q.label}: colour {q.colour}, marker offset {q.offset}")
     if band:
         print(f"  shaded {band[0]:.0f}-{band[1]:.0f}s: all generators finished")
+    for q in queries:
+        for iv in q.intervals:
+            a, b = q.secs(pd.Series([iv["start"], iv["end"]])).tolist()
+            print(f"  {q.label} restart {a:.0f}-{b:.0f}s ({b - a:.0f}s)")
 
 
 if __name__ == "__main__":

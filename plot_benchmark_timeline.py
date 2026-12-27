@@ -14,6 +14,11 @@ Panels, top to bottom:
                        otherwise broker-reported consumer lag (which is a
                        checkpoint-commit sawtooth, not a true backlog - stated
                        in the panel title when that is what is being shown).
+                       pendingRecords is hidden wherever it did not cover every
+                       source subtask (autoscaler runs recorded before the
+                       2026-10-12 poller fix summed only subtasks 0-1 after a
+                       scale-up), and the broker lag is drawn dashed instead,
+                       as it is during restarts.
   3. parallelism     - applied parallelism per vertex (step plot).
   4. busy/backpressure - per vertex, % of wall time. This is the panel that
                        explains the latency curve: a vertex at 100% busy is
@@ -51,7 +56,15 @@ Deliberate choices worth knowing:
   * All series are drawn from a fixed, colorblind-checked categorical order; the
     same vertex keeps the same colour across panels.
   * Rescale/restart markers come from the Kubernetes event stream in the
-    timeline CSV.
+    timeline CSV, placed at each event's own timestamp (not the poll time)
+    and limited to this run's window.
+  * Every series breaks across gaps in its own sampling (fs.break_gaps: an
+    interval > 3x the series' median), instead of drawing a straight segment
+    across them. While an autoscaler restart has no JobManager up, the REST
+    API returns nothing, and a line from the last sample before to the first
+    after would read as a measured ramp. The restart itself is shaded
+    ("Suspended" -> "to RUNNING"), and inside it the backlog panel shows the
+    broker-side lag (dashed) where the committed offset provably stood still.
   * t=0 is the instant the generator produced its first record
     (production_start_epoch, from run_metadata) -- the SAME origin the suite
     figures use, so a burst sits at the same x in every figure of the thesis.
@@ -68,22 +81,26 @@ import glob
 import gzip
 import math
 import os
+import re
 import sys
 
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import matplotlib.ticker
 import pandas as pd
 
-# Categorical palette, fixed order (validated colorblind-safe as a set on the
-# adjacent pairlist). Series identity follows the entity, never its rank in a
-# filtered subset, so a vertex keeps its colour in every panel.
-SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300"]
-INK = "#0b0b0b"
-INK_MUTED = "#52514e"
-GRID = "#d8d7d2"
-IDLE_BAND = "#e8e7e3"
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import thesis_figstyle as fs  # noqa: E402
+
+# Palette and ink come from the shared thesis style, so a Flink figure and a
+# NebulaStream figure use the same colour for the same thing.
+SERIES = fs.SERIES
+INK = fs.INK
+INK_MUTED = fs.INK_MUTED
+GRID = fs.GRID
+IDLE_BAND = fs.IDLE_BAND
 
 # Markers carry pod identity when the colour cycle wraps, and they also make
 # the ~50s metrics-server plateaus visible as discrete samples rather than as
@@ -183,17 +200,42 @@ def _role_rank(role):
     return ROLE_ORDER.index(role) if role in ROLE_ORDER else len(ROLE_ORDER)
 
 
+def pod_order(res):
+    """Pods by role, then by first appearance in the run."""
+    if res.empty:
+        return []
+    first = res.groupby("pod")["ts"].min()
+    return sorted(first.index, key=lambda p: (_role_rank(pod_role(p)), first[p], p))
+
+
 def pod_styles(res):
     """Pod -> (colour, marker), stable across both resource panels.
 
-    Ordered by role then name so the JobManager pods stay adjacent in the
-    legend and a pod keeps its identity between the CPU and memory panels.
+    Ordered by role then first appearance so the JobManager pods stay adjacent
+    in the legend and a pod keeps its identity between the CPU and memory panels.
     """
-    pods = sorted(set(res["pod"]), key=lambda p: (_role_rank(pod_role(p)), p))
     return {
         pod: (SERIES[i % len(SERIES)], MARKERS[i % len(MARKERS)])
-        for i, pod in enumerate(pods)
+        for i, pod in enumerate(pod_order(res))
     }
+
+
+def pod_labels(res):
+    """Pod -> "JM #1", "TM #2", ...: ordinal per role, in order of first appearance.
+
+    The pod name (luftdaten-job-6bb45ff546-6qlck) is a replicaset hash that
+    tells a reader nothing; what matters is that a rescale produced a NEW
+    JobManager pod, and an ordinal says exactly that.
+    """
+    counters, out = {}, {}
+    for pod in pod_order(res):
+        abbrev = ROLE_ABBREV.get(pod_role(pod))
+        if abbrev:
+            counters[abbrev] = counters.get(abbrev, 0) + 1
+            out[pod] = f"{abbrev} #{counters[abbrev]}"
+        else:
+            out[pod] = truncate(pod, 24)
+    return out
 
 
 # ------------------------------------------------------------------- unit parse
@@ -225,6 +267,9 @@ def parse_mem_mi(value):
         return float(value) / (1024.0 * 1024.0)
     except ValueError:
         return float("nan")
+
+
+ROLE_ABBREV = {"JobManager": "JM", "TaskManager": "TM"}
 
 
 def truncate(name, width=44):
@@ -339,6 +384,7 @@ def load_resources(path, pod_prefixes):
 # five of these figures sitting side by side in the same chapter.
 VERTEX_ROLES = ["source", "window", "sink"]
 ROLE_COLOUR = {"source": SERIES[0], "window": SERIES[1], "sink": SERIES[2]}
+ROLE_DASHES = {"source": (), "window": (5, 2), "sink": (1.5, 1.5)}
 
 
 def vertex_role(name):
@@ -396,14 +442,314 @@ def load_pending(path):
     return df.dropna(subset=["pending"])
 
 
-def load_restart_events(path):
+def _legacy_pending_subtasks(run_dir):
+    """{vertex_id: set of subtask indices} whose pendingRecords the poller summed.
+
+    For runs recorded before the poller wrote a pending_subtasks column: the
+    poller cached the metric ids it had found (.pending_metric_ids.json, keyed
+    by vertex id or job/vertex id) and, until 2026-10-12, never looked again --
+    so this set is exactly what every later sample summed. None when the run
+    has no cache file (coverage then cannot be judged).
+    """
+    path = os.path.join(run_dir, ".pending_metric_ids.json")
+    if not os.path.exists(path):
+        return None
+    import json
+
+    try:
+        with open(path) as fh:
+            cache = json.load(fh) or {}
+    except (OSError, ValueError):
+        return None
+    out = {}
+    for key, entry in cache.items():
+        vid = key.rsplit("/", 1)[-1]
+        for mid in (entry or {}).get("ids") or []:
+            head = str(mid).split(".", 1)[0]
+            if head.isdigit():
+                out.setdefault(vid, set()).add(int(head))
+    return out
+
+
+def pending_incomplete(run_dir, par):
+    """Source polls whose pendingRecords did NOT cover every subtask.
+
+    Returns (DataFrame[ts, coverage] of incomplete polls, list of spans
+    (start_ts, end_ts)). A span runs from the first incomplete poll to the
+    next complete one (or to the last poll), so a line drawn over it meets the
+    pendingRecords line where that resumes.
+
+    New runs say so per row (pending_subtasks = "found/parallelism"; the value
+    is NA when incomplete). Older runs summed a fixed set of subtasks found at
+    job start (see _legacy_pending_subtasks), so a sample is incomplete
+    whenever the source ran with a subtask outside that set: after every
+    autoscaler scale-up of the source, it read ~2/N of the real backlog.
+    """
+    empty = pd.DataFrame(columns=["ts", "coverage"]), []
+    path = newest(os.path.join(run_dir, "throughput_*.csv"))
+    if not path:
+        return empty
+    df = read_harness_csv(path)
+    if "pending_records" not in df.columns:
+        return empty
+    df = df[(df["vertex_id"] != "NA") & df["vertex_name"].astype(str).str.startswith("Source")].copy()
+    if df.empty:
+        return empty
+    df["ts"] = pd.to_datetime(df["timestamp"], utc=True, format="ISO8601")
+    if "pending_subtasks" in df.columns:
+        cov = df["pending_subtasks"].astype(str)
+        parts = cov.str.extract(r"^(\d+)/(\d+)$").astype(float)
+        df["coverage"] = cov
+        df["bad"] = parts[0] < parts[1]
+    else:
+        covered = _legacy_pending_subtasks(run_dir)
+        if covered is None or par.empty:
+            return empty
+        p = par[["timestamp", "vertex_id", "parallelism"]]
+        df = df.merge(p, on=["timestamp", "vertex_id"], how="left")
+        df = df[df["pending_records"] != "NA"]
+
+        def judge(row):
+            n = row["parallelism"]
+            if n != n:
+                return None
+            n = int(n)
+            have = covered.get(row["vertex_id"], set())
+            return f"{len(have & set(range(n)))}/{n}"
+
+        df["coverage"] = df.apply(judge, axis=1)
+        parts = df["coverage"].astype(str).str.extract(r"^(\d+)/(\d+)$").astype(float)
+        df["bad"] = parts[0] < parts[1]
+    polls = df.groupby("ts").agg(bad=("bad", "any"), coverage=("coverage", "first"))
+    polls = polls.sort_index()
+    spans, start = [], None
+    for ts, row in polls.iterrows():
+        if row["bad"] and start is None:
+            start = ts
+        elif not row["bad"] and start is not None:
+            spans.append((start, ts))
+            start = None
+    if start is not None:
+        spans.append((start, polls.index[-1]))
+    bad = polls[polls["bad"]].reset_index()[["ts", "coverage"]]
+    return bad, spans
+
+
+def in_spans(ts, spans):
+    """Boolean Series: is each timestamp inside any (start, end) span."""
+    mask = pd.Series(False, index=ts.index)
+    for a, b in spans:
+        mask |= (ts >= a) & (ts <= b)
+    return mask
+
+
+# Operator event lines in the timeline CSV look like
+#   "2026-08-27T23:52:39Z   Suspended                      Suspending existing deployment."
+# The leading timestamp is when the event HAPPENED. The row's own timestamp is
+# only when the poller logged it, and the poller re-dumps old events whenever
+# kubectl reports them again: the autoscaler-on Q5 run logs, at 23:59:09, a
+# "CREATED to RUNNING" that happened at 22:59:07 -- during the previous suite's
+# Q5. Keying on the row timestamp drew that as a rescale at t=565s.
+EVENT_RE = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)\s+(\S+)\s+(.*)$", re.S)
+SCALING_RE = re.compile(r"Vertex ID ([0-9a-f]+) \| Parallelism (\d+) -> (\d+)")
+
+
+def run_window(run_dir):
+    """(start, end) of this run as UTC timestamps from run_metadata, or (None, None)."""
+    meta = sorted(glob.glob(os.path.join(run_dir, "run_metadata", "*.json")))
+    if not meta:
+        return None, None
+    try:
+        import json
+
+        with open(meta[-1]) as fh:
+            m = json.load(fh) or {}
+        return (pd.to_datetime(float(m["start_epoch"]), unit="s", utc=True),
+                pd.to_datetime(float(m["end_epoch"]), unit="s", utc=True))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, None
+
+
+def load_job_events(path, start=None, end=None):
+    """Operator events of THIS run: DataFrame[ts, reason, message], deduplicated.
+
+    Events are placed at their own timestamp and kept only inside [start, end]
+    when the run window is known.
+    """
+    cols = ["ts", "reason", "message"]
     if not path or not os.path.exists(path):
-        return []
+        return pd.DataFrame(columns=cols)
     df = read_harness_csv(path)
     if "detail" not in df.columns:
+        return pd.DataFrame(columns=cols)
+    rows = []
+    for detail in df.loc[df["event_type"] == "flink_event", "detail"].astype(str):
+        m = EVENT_RE.match(detail.strip())
+        if m:
+            rows.append((m.group(1), m.group(2), m.group(3).strip()))
+    ev = pd.DataFrame(rows, columns=cols).drop_duplicates()
+    if ev.empty:
+        return ev
+    ev["ts"] = pd.to_datetime(ev["ts"], utc=True, format="ISO8601")
+    if start is not None:
+        ev = ev[ev["ts"] >= start]
+    if end is not None:
+        ev = ev[ev["ts"] <= end]
+    return ev.sort_values("ts", kind="stable").reset_index(drop=True)
+
+
+def running_events(events):
+    """Times the job reached RUNNING (first start and after every restart)."""
+    if events.empty:
         return []
-    mask = df["detail"].astype(str).str.contains("to RUNNING", na=False)
-    return list(pd.to_datetime(df.loc[mask, "timestamp"], utc=True, format="ISO8601"))
+    mask = events["message"].str.contains("to RUNNING", na=False)
+    return list(events.loc[mask, "ts"])
+
+
+def restart_intervals(events, run_end=None):
+    """Restarts as [{start, end, open, changes}], from the operator's job-state events.
+
+    The job leaves RUNNING when the operator logs "Suspended" (it cancels the
+    job to apply new parallelism; the operator emits no separate
+    RUNNING->CANCELLING event) and is back when the next "... to RUNNING"
+    arrives. A restart still open when the run ends gets end=run_end and
+    open=True. `changes` are the (vertex_id, from, to) of the ScalingReport
+    that triggered the restart.
+    """
+    out, cur = [], None
+    for ts, reason, msg in events[["ts", "reason", "message"]].itertuples(index=False):
+        if reason == "Suspended" and cur is None:
+            cur = {"start": ts, "end": None, "open": False, "changes": []}
+        elif "to RUNNING" in msg and cur is not None:
+            cur["end"] = ts
+            out.append(cur)
+            cur = None
+    if cur is not None:
+        cur["end"], cur["open"] = run_end, True
+        out.append(cur)
+    # The ScalingReport and the Suspended event carry the same second, so file
+    # order between them is arbitrary: match the latest report at or shortly
+    # before each start that came after the previous restart ended.
+    reports = events[events["reason"] == "ScalingReport"]
+    prev_end = None
+    for iv in out:
+        cand = reports[(reports["ts"] <= iv["start"] + pd.Timedelta(seconds=5))]
+        if prev_end is not None:
+            cand = cand[cand["ts"] > prev_end]
+        if not cand.empty:
+            iv["changes"] = [(v, int(a), int(b))
+                             for v, a, b in SCALING_RE.findall(cand["message"].iloc[-1])]
+        prev_end = iv["end"]
+    return out
+
+
+def rest_running_view(par, start):
+    """(last poll RUNNING before `start`, first poll RUNNING again after it), from
+    the REST poller's per-vertex job status. Either may be None.
+
+    An independent view of the same restart: the REST API answers with NA while
+    no JobManager is up, then CREATED, then RUNNING. The operator logs its
+    "to RUNNING" event a few seconds after the REST API already shows RUNNING
+    (it observes the job on its own reconcile loop), and when a restart is
+    still in progress as the harness stops polling events, the REST status is
+    the only record of when the job came back.
+    """
+    if par.empty or "status" not in par.columns:
+        return None, None
+    by_ts = par.groupby("ts")["status"].agg(lambda s: set(s) == {"RUNNING"})
+    before = by_ts[(by_ts.index <= start) & by_ts]
+    # The job may still answer RUNNING for a moment after the Suspended event;
+    # "back" means RUNNING after at least one poll that was not.
+    after = by_ts[by_ts.index > start]
+    down = after[~after]
+    back = None
+    if not down.empty:
+        up = after[(after.index > down.index[0]) & after]
+        back = up.index[0] if not up.empty else None
+    # Polls that returned nothing at all (no JobManager) never reach `par`;
+    # a jump in poll times counts as "not RUNNING" too.
+    if back is None and len(after) > 1:
+        gaps = after.index.to_series().diff() > pd.Timedelta(seconds=15)
+        if gaps.any():
+            first_after_gap = gaps[gaps].index[0]
+            up = after[(after.index >= first_after_gap) & after]
+            back = up.index[0] if not up.empty else None
+    return (before.index[-1] if not before.empty else None), back
+
+
+def kafka_totals(timeline_path):
+    """Broker-side totals per lag poll: DataFrame[ts, end, committed, lag].
+
+    Summed over partitions, from polls that reported every partition only (a
+    partial poll sums a subset and reads as the topic shrinking).
+    """
+    cols = ["ts", "end", "committed", "lag"]
+    if not timeline_path or not os.path.exists(timeline_path):
+        return pd.DataFrame(columns=cols)
+    per_ts = {}
+    with open(timeline_path, newline="") as fh:
+        for row in csv.DictReader(fh):
+            if row.get("event_type") != "kafka_lag" or not str(row.get("partition", "")).isdigit():
+                continue
+            try:
+                vals = (int(row["log_end_offset"]), int(row["current_offset"]), int(row["lag"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            per_ts.setdefault(row["timestamp"], {})[row["partition"]] = vals
+    if not per_ts:
+        return pd.DataFrame(columns=cols)
+    full = max(len(v) for v in per_ts.values())
+    df = pd.DataFrame(
+        [(ts, *(sum(x[i] for x in v.values()) for i in range(3)))
+         for ts, v in per_ts.items() if len(v) == full],
+        columns=["timestamp", "end", "committed", "lag"])
+    df["ts"] = pd.to_datetime(df["timestamp"], utc=True, format="ISO8601")
+    return df.sort_values("ts")[cols].reset_index(drop=True)
+
+
+# How far past the end of a restart the broker lag is still drawn, so that it
+# overlaps the first pendingRecords samples of the recovered job.
+OVERLAP_S = 30
+
+
+def broker_lag_during(timeline_path, intervals, overlap_s=OVERLAP_S, skip_spans=()):
+    """Broker-side lag inside each restart interval, where it is meaningful.
+
+    Returns [(interval, inside, after)]: the lag polls inside the interval, and
+    those in the `overlap_s` seconds after it -- drawn as an overlap check
+    against the recovered job's pendingRecords. Only intervals in which the
+    consumer group's committed offset (summed over partitions) stayed constant
+    are returned. That is what makes the value read as "records the job will
+    have to process after recovery": the KafkaSource commits only when a
+    checkpoint completes, and a last-state restart resumes from the latest
+    completed checkpoint. If the committed offset moved inside an interval, the
+    premise does not hold there and the interval is skipped with a note.
+
+    After the restart the line is the broker's view only: it drops when the
+    recovered job's first checkpoint commits, not as records are read, so it
+    stays high while pendingRecords (read position) already falls.
+    """
+    df = kafka_totals(timeline_path)
+    if df.empty or not intervals:
+        return []
+    out = []
+    for iv in intervals:
+        if iv["end"] is None:
+            continue
+        inside = df[(df["ts"] >= iv["start"]) & (df["ts"] <= iv["end"])]
+        if inside.empty:
+            continue
+        if inside["committed"].nunique() != 1:
+            print(f"  note: committed offset moved during the restart at "
+                  f"{iv['start']:%H:%M:%S}; broker lag not drawn there")
+            continue
+        after = df[(df["ts"] > iv["end"])
+                   & (df["ts"] <= iv["end"] + pd.Timedelta(seconds=overlap_s))]
+        # Where pendingRecords is incomplete after the restart there is nothing
+        # to check against; the broker lag is drawn there anyway (below).
+        after = after[~in_spans(after["ts"], skip_spans)]
+        out.append((iv, inside[["ts", "lag"]], after[["ts", "lag"]]))
+    return out
 
 
 def load_latency(path, bucket_seconds):
@@ -457,17 +803,18 @@ def idle_spans(rate_df, design_mean, t0, threshold=0.2):
     return spans
 
 
-def draw_resource_panel(ax, res, styles, value_col, unit, unit_suffix, requests, title,
-                        secs):
+def draw_resource_panel(ax, res, styles, labels, value_col, unit, unit_suffix, requests,
+                        title, secs, pod_legend=True):
     """One CPU-or-memory panel with every pod as its own colour+marker line."""
-    for pod in sorted(styles, key=lambda p: (_role_rank(pod_role(p)), p)):
-        g = res[res["pod"] == pod]
+    for pod in styles:
+        g = res[res["pod"] == pod].dropna(subset=[value_col])
         if g.empty:
             continue
         colour, marker = styles[pod]
-        ax.plot(secs(g["ts"]), g[value_col], color=colour, linewidth=1.5,
-                marker=marker, markersize=4, markevery=5, markeredgewidth=0,
-                label=truncate(pod, 34))
+        x, y = fs.break_gaps(secs(g["ts"]), g[value_col])
+        ax.plot(x, y, color=colour, linewidth=fs.LW_DATA,
+                marker=marker, markersize=3, markevery=5, markeredgewidth=0,
+                label=labels[pod] if pod_legend else None)
 
     # One request line per role actually present -- a single line cannot serve
     # a 1-CPU JobManager and a 4-CPU TaskManager on the same axis.
@@ -476,31 +823,22 @@ def draw_resource_panel(ax, res, styles, value_col, unit, unit_suffix, requests,
         request = requests.get(role)
         if not request:
             continue
-        ax.axhline(request, color=INK_MUTED, linestyle="--", linewidth=1.1,
-                   label=f"{role} request ({request:,.0f}{unit_suffix})")
+        ax.axhline(request, color=fs.C_REFERENCE, linestyle="--", linewidth=fs.LW_REFERENCE,
+                   label=f"{ROLE_ABBREV.get(role, role)} request {request:,.0f}{unit_suffix}")
         drawn.append(request)
 
     # Anchored at 0 so the comparison is against the request in absolute units,
     # with headroom scaled to the legend so it never covers the top series.
     peak = res[value_col].max()
     top = max([v for v in [peak] + drawn if v and v == v] or [1.0])
-    legend_rows = math.ceil((len(styles) + len(drawn)) / 2)
-    ax.set_ylim(0, top * (1.12 + 0.11 * legend_rows))
+    ax.set_ylim(0, top * 1.05)
 
     style_axis(ax, unit, title)
-    ax.legend(fontsize=7, loc="upper right", frameon=False, ncol=2, labelcolor=INK_MUTED)
+    fs.legend_top(ax, ncol=5)
 
 
 def style_axis(ax, ylabel, title):
-    ax.set_ylabel(ylabel, color=INK_MUTED, fontsize=9)
-    ax.set_title(title, color=INK, fontsize=10, loc="left", pad=6)
-    ax.grid(True, color=GRID, linewidth=0.6, alpha=0.9)
-    ax.set_axisbelow(True)
-    for spine in ("top", "right"):
-        ax.spines[spine].set_visible(False)
-    for spine in ("left", "bottom"):
-        ax.spines[spine].set_color(GRID)
-    ax.tick_params(colors=INK_MUTED, labelsize=8)
+    fs.style_axis(ax, ylabel, title)
 
 
 def main():
@@ -531,8 +869,11 @@ def main():
         "parallelism,memory for a suite whose shared conditions are already "
         "plotted once by plot_suite_common.py.",
     )
-    ap.add_argument("--title", default=None, help="figure title (default: directory name)")
+    ap.add_argument("--title", default=None,
+                    help="figure title (default: none -- thesis figures carry their "
+                    "title in the LaTeX caption)")
     args = ap.parse_args()
+    fs.apply()
 
     run_dir = args.run_dir
     latency_path = find_latency_path(run_dir)
@@ -547,7 +888,9 @@ def main():
     )
     bp = load_backpressure(newest(os.path.join(run_dir, "backpressure_*.csv")))
     pending = load_pending(newest(os.path.join(run_dir, "throughput_*.csv")))
-    restarts = load_restart_events(timeline_path)
+    win_start, win_end = run_window(run_dir)
+    events = load_job_events(timeline_path, win_start, win_end)
+    restarts = running_events(events)
     rate_df, lag_df = load_input_curve(timeline_path)
     lat = load_latency(latency_path, args.bucket_seconds)
     if lat.empty:
@@ -573,14 +916,14 @@ def main():
     # figures. Samples that predate it (the lag poller starts first) get
     # negative seconds, which is correct rather than something to hide.
     t0 = production_anchor(run_dir)
-    x_label = "time since generator started producing (s)"
+    x_label = fs.X_LABEL
     if t0 is None:
         t0_candidates = [lat["ts"].min()]
         for frame, col in ((par, "ts"), (res, "ts"), (bp, "ts"), (rate_df, "ts"), (pending, "ts")):
             if not frame.empty:
                 t0_candidates.append(frame[col].min())
         t0 = min(t0_candidates)
-        x_label = "time since start of run (s)"
+        x_label = fs.X_LABEL_FALLBACK
         print("note: no production_start_epoch in run_metadata; "
               "x axis falls back to the earliest sample of any series")
 
@@ -588,6 +931,20 @@ def main():
         return (series - t0).dt.total_seconds()
 
     restart_secs = [(r - t0).total_seconds() for r in restarts]
+    # A restart still open at the end of the run is shaded to the last sample
+    # of anything, not to the metadata end (which includes harness teardown).
+    data_end = max(f["ts"].max() for f in (par, res, bp, pending, lat, rate_df)
+                   if not f.empty)
+    intervals = restart_intervals(events, run_end=data_end)
+    # No operator "to RUNNING" before the run ended: close the band where the
+    # REST API first reported the job RUNNING again, if it did.
+    for iv in intervals:
+        if iv["open"]:
+            _, back = rest_running_view(par, iv["start"])
+            if back is not None:
+                iv["end"], iv["open"], iv["end_source"] = back, False, "REST status"
+    restart_bands = [((iv["start"] - t0).total_seconds(), (iv["end"] - t0).total_seconds())
+                     for iv in intervals]
     bands = idle_spans(rate_df, design_mean, t0)
 
     # A span that runs to the end of the rate curve is the post-run DRAIN, not a
@@ -603,6 +960,25 @@ def main():
         for _, b in bands
     ]
 
+    # pendingRecords that summed only some source subtasks (after an autoscaler
+    # scale-up, in runs recorded before the poller fix) is not drawn; the
+    # broker-side lag stands in for it there.
+    bad_polls, bad_spans = pending_incomplete(run_dir, par)
+    if not pending.empty and not bad_polls.empty:
+        src = pending["vertex_name"].astype(str).str.startswith("Source")
+        pending = pending[~(src & pending["ts"].isin(set(bad_polls["ts"])))]
+    broker_lag = (broker_lag_during(timeline_path, intervals, skip_spans=bad_spans)
+                  if not pending.empty or bad_spans else [])
+    kt = kafka_totals(timeline_path) if bad_spans else pd.DataFrame()
+    scaleup_lag = pd.DataFrame()
+    if bad_spans and not kt.empty:
+        restart_mask = in_spans(kt["ts"], [(iv["start"], iv["end"]) for iv in intervals])
+        keep = in_spans(kt["ts"], bad_spans) & ~restart_mask
+        # One poll either side, so the line meets the restart segment and the
+        # resumed pendingRecords instead of starting in mid-air.
+        keep = keep | keep.shift(1, fill_value=False) | keep.shift(-1, fill_value=False)
+        scaleup_lag = kt[keep]
+
     have = {
         "input": not rate_df.empty,
         "backlog": not (pending.empty and lag_df.empty),
@@ -617,17 +993,14 @@ def main():
     if unknown:
         sys.exit(f"error: unknown panel(s) {', '.join(unknown)}; choose from {', '.join(ALL_PANELS)}")
     styles = pod_styles(res)
+    labels = pod_labels(res)
     active = [name for name in ALL_PANELS if name in wanted and have[name]]
     if not active:
         sys.exit("error: none of the requested panels has any data")
     dropped = [name for name in ALL_PANELS if name in wanted and not have[name]]
     if dropped:
         print(f"note: no data for {', '.join(dropped)}; panel(s) skipped")
-    fig, axes = plt.subplots(
-        len(active), 1, figsize=(13, 2.5 * len(active)), sharex=True, facecolor="white"
-    )
-    if len(active) == 1:
-        axes = [axes]
+    fig, axes = fs.timeline_figure(len(active), latency_last=active[-1] == "latency")
     ax_by = dict(zip(active, axes))
 
     def decorate(ax, first=False):
@@ -637,23 +1010,30 @@ def main():
             show = first and label not in seen
             seen.add(label)
             ax.axvspan(a, b, color=IDLE_BAND, zorder=0, label=label if show else None)
+        for i, (a, b) in enumerate(restart_bands):
+            ax.axvspan(a, b, color=fs.RESTART_BAND, zorder=0, linewidth=0,
+                       label=fs.RESTART_LABEL if (first and i == 0) else None)
         for i, x in enumerate(restart_secs):
             ax.axvline(
-                x, color=INK_MUTED, linestyle=":", linewidth=1.1, alpha=0.8, zorder=1,
-                label="job reached RUNNING (start / rescale)" if (first and i == 0) else None,
+                x, color=INK_MUTED, linestyle=":", linewidth=fs.LW_REFERENCE, alpha=0.8, zorder=1,
+                label="job RUNNING (start/rescale)" if (first and i == 0) else None,
             )
 
     # 1 — input rate
     if "input" in ax_by:
         ax = ax_by["input"]
         decorate(ax, first=True)
-        ax.plot(secs(rate_df["ts"]), rate_df["rate"], color=SERIES[0], linewidth=1.8,
+        x, y = fs.break_gaps(secs(rate_df["ts"]), rate_df["rate"])
+        ax.plot(x, y, color=fs.C_OFFERED, linewidth=fs.LW_DATA,
                 label="produced into Kafka (10s mean)")
         if design_mean:
-            ax.axhline(design_mean, color=INK_MUTED, linestyle="--", linewidth=1.1,
+            ax.axhline(design_mean, color=fs.C_REFERENCE, linestyle="--",
+                       linewidth=fs.LW_REFERENCE,
                        label=f"configured mean {design_mean:,.0f} rec/s")
-        style_axis(ax, "records / s", "Input rate — what load the system actually received")
-        ax.legend(fontsize=8, loc="upper right", frameon=False, labelcolor=INK_MUTED)
+        style_axis(ax, fs.Y_RATE, fs.OFFERED_TITLE)
+        ax.set_ylim(bottom=0)
+        fs.compact_numbers(ax)
+        fs.legend_top(ax, ncol=2)
 
     # 2 — backlog
     if "backlog" in ax_by:
@@ -661,26 +1041,58 @@ def main():
         decorate(ax)
         if not pending.empty:
             for role, vertex, group in role_sorted(pending):
-                ax.plot(secs(group["ts"]), group["pending"], color=ROLE_COLOUR[role],
-                        linewidth=1.8, label=f"pendingRecords — {truncate(vertex, 30)}")
-            title = "Backlog — source pendingRecords (true backlog)"
+                x, y = fs.break_gaps(secs(group["ts"]), group["pending"])
+                ax.plot(x, y, color=ROLE_COLOUR[role],
+                        linewidth=fs.LW_DATA, label=f"pendingRecords — {role}")
+            # While the job restarts there is no pendingRecords; the broker
+            # still answers, and its lag is what the job resumes into.
+            if not scaleup_lag.empty:
+                x, y = fs.break_gaps(secs(scaleup_lag["ts"]), scaleup_lag["lag"])
+                ax.plot(x, y, color=fs.C_BACKLOG, linestyle=(0, (5, 2)),
+                        linewidth=fs.LW_SECONDARY,
+                        label="broker lag (pendingRecords incomplete after scale-up)")
+            for i, (iv, inside, after) in enumerate(broker_lag):
+                ax.plot(secs(inside["ts"]), inside["lag"], color=fs.C_BACKLOG, linestyle="--",
+                        linewidth=fs.LW_DATA, marker="o", markersize=2.5, markeredgewidth=0,
+                        label="broker lag (during restart)" if i == 0 else None)
+                # Continued OVERLAP_S past the restart, with hollow markers, so
+                # it can be read against the recovered job's pendingRecords.
+                if not after.empty:
+                    both = pd.concat([inside.tail(1), after])
+                    ax.plot(secs(both["ts"]), both["lag"], color=fs.C_BACKLOG,
+                            linestyle="--", linewidth=fs.LW_SECONDARY, marker="o",
+                            markersize=3, markerfacecolor="white", markeredgewidth=0.8,
+                            markevery=list(range(1, len(both))),
+                            label=(f"broker lag (overlap check, {OVERLAP_S}s after restart)"
+                                   if i == 0 else None))
+            title = ("Backlog — source pendingRecords (solid), broker lag (dashed)"
+                     if (broker_lag or not scaleup_lag.empty)
+                     else "Backlog — source pendingRecords (true backlog)")
         else:
-            ax.plot(secs(lag_df["ts"]), lag_df["lag"], color=SERIES[0], linewidth=1.8,
+            x, y = fs.break_gaps(secs(lag_df["ts"]), lag_df["lag"])
+            ax.plot(x, y, color=fs.C_BACKLOG, linewidth=fs.LW_DATA,
                     label="consumer-group lag (committed)")
-            title = ("Backlog — broker-reported consumer lag. NOTE: a sawtooth, not a true "
-                     "backlog: Flink commits only at each 30s checkpoint")
-        style_axis(ax, "records", title)
-        ax.legend(fontsize=8, loc="upper right", frameon=False, labelcolor=INK_MUTED)
+            title = ("Backlog — broker-reported consumer lag (a sawtooth: Flink "
+                     "commits only at each 30s checkpoint)")
+        ax.set_ylim(bottom=0)
+        fs.compact_numbers(ax)
+        style_axis(ax, fs.Y_RECORDS, title)
+        fs.legend_top(ax, ncol=2)
 
     # 3 — parallelism
     if "parallelism" in ax_by:
         ax = ax_by["parallelism"]
         decorate(ax)
         for role, vertex, group in role_sorted(par):
-            ax.step(secs(group["ts"]), group["parallelism"], where="post",
-                    color=ROLE_COLOUR[role], linewidth=1.8, label=truncate(vertex))
+            x, y = fs.break_gaps(secs(group["ts"]), group["parallelism"])
+            # Dashed per role, as in plot_suite_common.py: after a rescale two
+            # vertices often share a parallelism and would draw one line.
+            ax.step(x, y, where="post", color=ROLE_COLOUR[role], linewidth=fs.LW_DATA,
+                    dashes=ROLE_DASHES[role], label=role)
+        ax.set_ylim(0, ax.get_ylim()[1])
+        ax.yaxis.set_major_locator(matplotlib.ticker.MaxNLocator(nbins=3, integer=True))
         style_axis(ax, "parallelism", "Applied parallelism per vertex")
-        ax.legend(fontsize=8, loc="upper right", frameon=False, labelcolor=INK_MUTED)
+        fs.legend_top(ax, ncol=3)
 
     # 4 — busy / backpressure
     if "backpressure" in ax_by:
@@ -689,58 +1101,83 @@ def main():
         vertices = role_sorted(bp)
         for role, vertex, group in vertices:
             colour = ROLE_COLOUR[role]
-            name = truncate(vertex, 34)
-            ax.plot(secs(group["ts"]), group["busy_pct"], color=colour, linewidth=1.4,
-                    linestyle="--", alpha=0.85, label=f"busy — {name}")
-            ax.plot(secs(group["ts"]), group["backpressure_pct"], color=colour, linewidth=1.8,
-                    label=f"backpressured — {name}")
-        # The axis is a percentage, so it stops at 100; the extra headroom above
-        # it is blank space for the legend, which otherwise lands on the curves
-        # (six entries for a three-vertex query).
-        legend_rows = math.ceil(2 * len(vertices) / 2)
-        ax.set_ylim(-4, 100 + 17 * legend_rows)
-        ax.set_yticks([0, 20, 40, 60, 80, 100])
-        style_axis(ax, "% of wall time", "Busy (dashed) and backpressured (solid) time per vertex")
-        ax.legend(fontsize=7, loc="upper right", frameon=False, ncol=2, labelcolor=INK_MUTED)
+            name = role
+            x, busy = fs.break_gaps(secs(group["ts"]), group["busy_pct"])
+            _, bpr = fs.break_gaps(secs(group["ts"]), group["backpressure_pct"])
+            ax.plot(x, busy, color=colour,
+                    linewidth=fs.LW_SECONDARY, linestyle="--", alpha=0.85,
+                    label=f"busy — {name}")
+            ax.plot(x, bpr, color=colour,
+                    linewidth=fs.LW_DATA, label=f"backpressured — {name}")
+        # A percentage: the axis stops at 100, with a hair of margin so a
+        # curve sitting at 0 or 100 is not drawn on top of the frame.
+        ax.set_ylim(-4, 104)
+        ax.set_yticks([0, 50, 100])
+        style_axis(ax, fs.Y_PCT, "Busy (dashed) and backpressured (solid) time per vertex")
+        # The title states the dash convention, so the key needs only the
+        # vertex colours: one row instead of six entries.
+        handles = [plt.Line2D([], [], color=ROLE_COLOUR[r], linewidth=fs.LW_DATA)
+                   for r, _, _ in vertices]
+        fs.legend_top(ax, ncol=3, handles=handles, labels=[r for r, _, _ in vertices])
 
     # 5 and 6 — CPU then memory, one panel per pod (or per role). Memory keeps
     #     its own panels rather than a second y-axis on the CPU ones: a
     #     dual-scale chart is the most consistently misread form there is.
     for section, value_col, unit, unit_suffix, requests, title in (
-        ("cpu", "cpu_m", "millicores", "m", ROLE_CPU_REQUEST_M,
-         "CPU per pod — metrics-server refreshes ~every 50s, so this is a ~50s average"),
-        ("memory", "mem_mi", "Mi", " Mi", ROLE_MEM_REQUEST_MI, "Memory per pod"),
+        ("cpu", "cpu_m", fs.Y_CPU, "m", ROLE_CPU_REQUEST_M,
+         "CPU per pod (metrics-server ~50s average)"),
+        ("memory", "mem_mi", fs.Y_MEM, " Mi", ROLE_MEM_REQUEST_MI, "Memory per pod"),
     ):
         ax = ax_by.get(section)
         if ax is None:
             continue
         decorate(ax)
-        draw_resource_panel(ax, res, styles, value_col, unit, unit_suffix, requests,
-                            title, secs)
+        # Both panels draw the same pods in the same colour+marker; the pod key
+        # is given once, in the CPU panel (or in memory when CPU is not drawn).
+        pod_legend = section == "cpu" or "cpu" not in ax_by
+        draw_resource_panel(ax, res, styles, labels, value_col, unit, unit_suffix, requests,
+                            title, secs, pod_legend=pod_legend)
 
     # 7 — latency
     ax = ax_by.get("latency")
     if ax is not None:
         decorate(ax)
         x = secs(lat["ts"])
-        ax.plot(x, lat["p50"], color=SERIES[0], linewidth=1.8,
+        ax.plot(x, lat["p50"], color=fs.C_P50, linewidth=fs.LW_DATA,
                 label=f"p50 ({args.bucket_seconds}s buckets)")
-        ax.plot(x, lat["p95"], color=SERIES[1], linewidth=1.6, linestyle="--",
+        ax.plot(x, lat["p95"], color=fs.C_P95, linewidth=fs.LW_DATA, linestyle="--",
                 label=f"p95 ({args.bucket_seconds}s buckets)")
         ax.set_yscale("log")
-        style_axis(ax, "latency (ms, log scale)",
-                   "End-to-end latency — gaps are real: no records arrived there")
-        ax.legend(fontsize=8, loc="upper right", frameon=False, labelcolor=INK_MUTED)
+        style_axis(ax, fs.Y_LATENCY,
+                   "End-to-end latency (gaps: no records arrived)")
+        fs.legend_top(ax, ncol=2)
 
-    axes[-1].set_xlabel(x_label, color=INK_MUTED, fontsize=9)
-    title = args.title or os.path.basename(run_dir.rstrip("/"))
-    fig.suptitle(title, color=INK, fontsize=12, x=0.01, ha="left", y=0.997)
-    fig.tight_layout(rect=(0, 0, 1, 0.985))
-    fig.savefig(args.output, dpi=150, facecolor="white")
+    axes[-1].set_xlabel(x_label, color=INK_MUTED, fontsize=fs.BASE_PT)
+    if args.title:
+        fig.suptitle(args.title, color=INK, fontsize=fs.BASE_PT, x=0.01, ha="left", y=0.997)
+        fig.tight_layout(rect=(0, 0, 1, 0.985))
+    else:
+        fig.tight_layout(h_pad=0.6)
+    fs.save(fig, args.output)
     print(f"Saved to {args.output}")
     if bands:
         for (a, b), label in zip(bands, band_labels):
             print(f"  shaded {a:.0f}-{b:.0f}s ({b - a:.0f}s, no input): {label}")
+    for iv, (a, b) in zip(intervals, restart_bands):
+        note = (" — still open at run end" if iv["open"]
+                else " — end from REST status, no operator event logged" if iv.get("end_source")
+                else "")
+        print(f"  restart {a:.0f}-{b:.0f}s ({b - a:.0f}s){note}")
+    for a, b in bad_spans:
+        print(f"  pendingRecords incomplete {(a - t0).total_seconds():.0f}-"
+              f"{(b - t0).total_seconds():.0f}s: broker lag drawn instead")
+    if not bad_polls.empty:
+        print(f"  ({len(bad_polls)} source polls hidden; coverage "
+              f"{', '.join(sorted(set(bad_polls['coverage'].astype(str))))})")
+    for iv, inside, after in broker_lag:
+        print(f"  broker lag drawn {(iv['start'] - t0).total_seconds():.0f}s: "
+              f"{len(inside)} polls inside (committed offset constant), "
+              f"{len(after)} in the {OVERLAP_S}s overlap")
 
 
 if __name__ == "__main__":
