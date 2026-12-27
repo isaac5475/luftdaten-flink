@@ -49,6 +49,7 @@ import gzip
 import json
 import math
 import os
+import re
 import statistics
 import sys
 from collections import defaultdict
@@ -532,6 +533,82 @@ def load_pending_series(path, job_id=None):
     return sorted(per_time.items())
 
 
+def pending_coverage(query_dir, job_id=None):
+    """How many source pendingRecords samples summed EVERY source subtask.
+
+    Returns {"polls", "incomplete", "worst"} or None when it cannot be judged.
+
+    Until 2026-10-12 utils/flink_metrics_poll.py cached the source's
+    pendingRecords metric ids the first time it found them -- at the job's
+    initial parallelism, subtasks 0 and 1 -- and never looked again. After an
+    autoscaler scale-up of the source to N subtasks it kept summing those two,
+    so pendingRecords read ~2/N of the real backlog for the rest of the run
+    (checked against the broker on every F-Auto restart: 0.20 for 2->8,
+    0.39-0.45 for 2->4). Those runs have no record of coverage per row; the
+    ids the poller used are in .pending_metric_ids.json and the parallelism of
+    each poll is in parallelism_*.csv, which together say which samples were
+    complete. Newer runs write pending_subtasks ("found/parallelism") per row.
+    """
+    tp = newest(os.path.join(query_dir, "throughput_*.csv"))
+    if not tp:
+        return None
+    with open(tp, newline="") as fh:
+        rows = [r for r in csv.DictReader(fh)
+                if not other_job(r, job_id)
+                and str(r.get("vertex_name", "")).startswith("Source")
+                and r.get("pending_records") not in (None, "")]
+    if not rows:
+        return None
+
+    def ratio(text):
+        try:
+            a, b = str(text).split("/")
+            return int(a), int(b)
+        except ValueError:
+            return None
+
+    covs = []
+    if "pending_subtasks" in rows[0]:
+        covs = [ratio(r.get("pending_subtasks")) for r in rows]
+    else:
+        cache_path = os.path.join(query_dir, ".pending_metric_ids.json")
+        par_path = newest(os.path.join(query_dir, "parallelism_*.csv"))
+        if not os.path.exists(cache_path) or not par_path:
+            return None
+        try:
+            with open(cache_path) as fh:
+                cache = json.load(fh) or {}
+        except (OSError, ValueError):
+            return None
+        covered = defaultdict(set)
+        for key, entry in cache.items():
+            for mid in (entry or {}).get("ids") or []:
+                head = str(mid).split(".", 1)[0]
+                if head.isdigit():
+                    covered[key.rsplit("/", 1)[-1]].add(int(head))
+        par = {}
+        with open(par_path, newline="") as fh:
+            for r in csv.DictReader(fh):
+                try:
+                    par[(r["timestamp"], r["vertex_id"])] = int(r["parallelism"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+        for r in rows:
+            if r.get("pending_records") == "NA":
+                continue
+            n = par.get((r["timestamp"], r["vertex_id"]))
+            if n is None:
+                continue
+            covs.append((len(covered.get(r["vertex_id"], set()) & set(range(n))), n))
+    covs = [c for c in covs if c]
+    if not covs:
+        return None
+    bad = [c for c in covs if c[0] < c[1]]
+    worst = min(bad, key=lambda c: c[0] / c[1]) if bad else None
+    return {"polls": len(covs), "incomplete": len(bad),
+            "worst": f"{worst[0]}/{worst[1]}" if worst else None}
+
+
 def backlog_by_burst(series, windows, lead_s=15, recovered_at=0.10):
     """Peak backlog per burst, and how long it took to come down.
 
@@ -756,37 +833,66 @@ def engine_prefix(metadata):
     return ENGINE_POD_PREFIX.get(system, DEFAULT_POD_PREFIX)
 
 
+def pod_role(pod):
+    """Group a pod name into its role: every Flink TaskManager is one role, any
+    other pod is its Deployment name (ReplicaSet hash and pod suffix dropped)."""
+    if "taskmanager" in pod:
+        return "taskmanager"
+    return re.sub(r"-[a-z0-9]{8,10}-[a-z0-9]{5}$", "", pod)
+
+
 def load_resources(path, prefix=DEFAULT_POD_PREFIX):
+    """Engine CPU/memory as the SUM over every matching pod at each poll.
+
+    The engine is more than one pod -- Flink is a JobManager plus one or more
+    TaskManagers, NES-Dist runs four nebula-worker pods -- and the sampler writes
+    one row per pod per poll, all sharing the poll's timestamp. Averaging those
+    rows directly (as this function did until 2026-10-31) pooled a ~100m
+    JobManager with the TaskManager and reported roughly half the engine's real
+    CPU, and took 'peak' from a single pod. Rows are therefore summed per
+    timestamp first; per_role keeps the breakdown the same way."""
     if not path or not os.path.exists(path):
         return None
-    cpu, mem, distinct = [], [], set()
-    rows = []
+    total = defaultdict(lambda: [None, None])  # ts -> [cpu, mem], summed over pods
+    by_role = defaultdict(lambda: defaultdict(lambda: [None, None]))
     with open(path, newline="") as fh:
         for row in csv.DictReader(fh):
             pod = str(row.get("pod", ""))
             if not pod.startswith(prefix):
                 continue
-            rows.append((parse_iso_epoch(row.get("timestamp")), row))
-    # Sorted by time: the FIRST memory sample is what says whether the process
-    # started fresh, and the sampler does not guarantee row order.
-    for _, row in sorted(rows, key=lambda r: (r[0] is None, r[0])):
-        c, m = parse_cpu(row.get("cpu")), parse_mem(row.get("memory"))
-        if c is not None:
-            cpu.append(c)
-            distinct.add(c)
-        if m is not None:
-            mem.append(m)
-    if not cpu:
+            ts = parse_iso_epoch(row.get("timestamp"))
+            if ts is None:
+                continue
+            c, m = parse_cpu(row.get("cpu")), parse_mem(row.get("memory"))
+            for slot in (total[ts], by_role[pod_role(pod)][ts]):
+                if c is not None:
+                    slot[0] = (slot[0] or 0.0) + c
+                if m is not None:
+                    slot[1] = (slot[1] or 0.0) + m
+
+    def summarise(series):
+        # Sorted by time: the FIRST memory sample is what says whether the
+        # process started fresh, and the sampler does not guarantee row order.
+        polls = [series[t] for t in sorted(series)]
+        cpu = [c for c, _ in polls if c is not None]
+        mem = [m for _, m in polls if m is not None]
+        if not cpu:
+            return None
+        return {
+            "cpu_mean_m": statistics.fmean(cpu),
+            "cpu_peak_m": max(cpu),
+            "mem_mean_mi": statistics.fmean(mem) if mem else None,
+            "mem_peak_mi": max(mem) if mem else None,
+            "mem_first_mi": mem[0] if mem else None,
+            "samples": len(cpu),
+            "distinct_cpu_values": len(set(cpu)),
+        }
+
+    result = summarise(total)
+    if result is None:
         return None
-    return {
-        "cpu_mean_m": statistics.fmean(cpu),
-        "cpu_peak_m": max(cpu),
-        "mem_mean_mi": statistics.fmean(mem) if mem else None,
-        "mem_peak_mi": max(mem) if mem else None,
-        "mem_first_mi": mem[0] if mem else None,
-        "samples": len(cpu),
-        "distinct_cpu_values": len(distinct),
-    }
+    result["per_role"] = {role: summarise(s) for role, s in sorted(by_role.items())}
+    return result
 
 
 def observed_engine_pods(path, prefix):
@@ -944,7 +1050,22 @@ def analyse_query(query_dir, pod_prefix=None, latency_path=None, name=None):
         result["burst_windows"] = [(a - production_epoch(meta, samples),
                                     b - production_epoch(meta, samples)) for a, b in windows]
         pending = load_pending_series(newest(os.path.join(query_dir, "throughput_*.csv")), job_id)
-        if pending:
+        cover = pending_coverage(query_dir, job_id)
+        result["pending_coverage"] = cover
+        broker = [(s[0], s[2]) for s in samples if s[2] is not None]
+        if pending and cover and cover["incomplete"] and broker:
+            # Part of the run summed only some source subtasks, so pendingRecords
+            # under-reports there by an unknown, time-varying factor. The broker
+            # lag counts every partition; it runs high by up to one checkpoint
+            # interval of processed-but-uncommitted records, which is the lesser
+            # error, and it is the same quantity for every burst of the run.
+            result["backlog_source"] = (
+                "consumer-group lag (pendingRecords incomplete: "
+                f"{cover['incomplete']}/{cover['polls']} source polls, down to "
+                f"{cover['worst']} subtasks)")
+            result["backlog_by_burst_partial_pending"] = backlog_by_burst(pending, windows)
+            backlog_series = broker
+        elif pending:
             result["backlog_source"] = "engine pendingRecords"
             backlog_series = pending
         else:
@@ -1198,6 +1319,13 @@ def print_run(run_dir, queries):
             print("     NebulaStream the group belongs to the kafka-tcp-bridge, so it measures how far")
             print("     behind the BRIDGE is, not the engine. Do NOT compare it with a pendingRecords")
             print("     column from another run -- the two count different things.")
+        if any(s and "pendingRecords incomplete" in s for s in sources):
+            print("  !! Some runs' pendingRecords summed only part of the source subtasks after an")
+            print("     autoscaler scale-up (poller bug, fixed 2026-10-12); their peaks are taken from")
+            print("     committed broker lag instead -- exact during restarts, otherwise high by up to")
+            print("     one 30s checkpoint interval of uncommitted records; recovery is resolved only")
+            print("     to the commit cadence. The partial values are kept in the JSON as")
+            print("     backlog_by_burst_partial_pending.")
         print("  Latency recovery: seconds until p95 of newly produced records returns to 1.5x")
         print("  the steady-state p95 above (5s bins; 'n/r' = every bin too sparse to resolve).")
         header = f"  {'query':<40}"
@@ -1207,7 +1335,8 @@ def print_run(run_dir, queries):
         for q in queries:
             bursts = q.get("backlog_by_burst") or []
             recov = q.get("latency_recovery") or []
-            row = f"  {q['name'][:40]:<40}"
+            mark = " [lag]" if "pendingRecords incomplete" in str(q.get("backlog_source")) else ""
+            row = f"  {(q['name'][:40 - len(mark)] + mark):<40}"
             for i, b in enumerate(bursts):
                 if not b:
                     row += f" {'-':>16} {'-':>8} {'-':>8}"
@@ -1243,6 +1372,8 @@ def print_run(run_dir, queries):
     print(f"  engine pods matched by prefix '{prefix}*'; everything else in the namespace "
           "(Kafka, rtracker,")
     print("  and on NebulaStream the kafka-tcp-bridge replicas) is harness and is excluded.")
+    print("  engine cpu = SUM over those pods per poll; the per-role lines split it (each role")
+    print("  is itself summed over its pods, e.g. all TaskManagers), and role peaks need not coincide.")
     print(f"  {'query':<40} {'job ids':>8} {'downtime_s':>11} {'engine cpu mean/peak m':>24} {'sink p=1':>9}")
     for q in queries:
         par, res = q.get("parallelism"), q.get("resources")
@@ -1254,6 +1385,11 @@ def print_run(run_dir, queries):
             f"{fmt((par or {}).get('downtime_total_s'), '11.0f')} {cpu:>24} "
             f"{str((par or {}).get('sink_pinned_at_1', '-')):>9}"
         )
+        roles = (res or {}).get("per_role") or {}
+        if len(roles) > 1:
+            for role, r in roles.items():
+                if r:
+                    print(f"      {role[:56]:<56} {r['cpu_mean_m']:.0f}/{r['cpu_peak_m']:.0f}")
     if any(q.get("resources") for q in queries):
         res = next(q["resources"] for q in queries if q.get("resources"))
         print(
@@ -1365,6 +1501,8 @@ def main():
             if os.path.isdir(p)
             and not os.path.islink(p)
             and os.path.basename(p) not in ("run_metadata", "config_snapshot")
+            # rendered thesis figures (render_thesis_figures.py), not a query
+            and not os.path.basename(p).startswith("figures")
         )
         if query_dirs:
             queries = [analyse_query(q, pod_prefix=args.pod_prefix) for q in query_dirs]
