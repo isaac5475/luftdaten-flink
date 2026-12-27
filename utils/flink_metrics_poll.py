@@ -78,8 +78,20 @@ def to_float(value):
 PENDING_RETRY_SECONDS = 60
 
 
-def resolve_pending_metric(base_url, job_id, vid, timeout, cache_path):
-    """Find the id of the Kafka source's pendingRecords metric for this vertex.
+def subtask_of(metric_id):
+    """0 for "0.Source__Kafka_source.pendingRecords"; None if not subtask-prefixed."""
+    head = str(metric_id).split(".", 1)[0]
+    return int(head) if head.isdigit() else None
+
+
+def covers(ids, parallelism):
+    """True when `ids` name a pendingRecords metric for every subtask 0..p-1."""
+    have = {subtask_of(i) for i in ids or []}
+    return all(i in have for i in range(max(1, int(parallelism or 1))))
+
+
+def resolve_pending_metric(base_url, job_id, vid, timeout, cache_path, parallelism=None):
+    """Find the ids of the Kafka source's pendingRecords metric for this vertex.
 
     Its full name is decorated with the operator scope, and the Kafka source
     registers it LAZILY — it does not exist until the reader has actually fetched
@@ -87,8 +99,17 @@ def resolve_pending_metric(base_url, job_id, vid, timeout, cache_path):
     rather than guessed, and a NEGATIVE result is only cached for
     PENDING_RETRY_SECONDS: caching "not found" permanently is exactly the bug
     that made the column read NA for a whole run, because the first poll happened
-    while the job was still idle. Positive results are cached for good (the id
-    list is ~430 entries, so re-fetching it every poll is not free).
+    while the job was still idle.
+
+    A positive result is reused only while it names one id per CURRENT subtask.
+    It used to be cached for good, which broke every autoscaler run: the ids
+    were found at the job's initial parallelism of 2 (subtasks 0 and 1), and
+    after the autoscaler raised the source to 4 or 8 subtasks the poller kept
+    summing only those two -- pendingRecords read ~2/N of the real backlog for
+    the rest of the run. Now an id list that does not cover every subtask is
+    looked up again on the next poll (the id list is ~430 entries, so this
+    costs one extra request per poll only while coverage is incomplete, e.g.
+    the few polls before a rescaled job's readers have registered the metric).
     """
     cache = {}
     if cache_path and os.path.exists(cache_path):
@@ -106,13 +127,14 @@ def resolve_pending_metric(base_url, job_id, vid, timeout, cache_path):
     now = datetime.datetime.now(datetime.timezone.utc).timestamp()
     if isinstance(entry, dict):
         if entry.get("ids"):
-            return entry["ids"]
-        if now - entry.get("checked_at", 0) < PENDING_RETRY_SECONDS:
+            if covers(entry["ids"], parallelism):
+                return entry["ids"]
+        elif now - entry.get("checked_at", 0) < PENDING_RETRY_SECONDS:
             return None
 
     ids = get_json(base_url, f"/jobs/{job_id}/vertices/{vid}/metrics", timeout) or []
     matches = [m.get("id") for m in ids if "pendingrecords" in str(m.get("id", "")).lower()]
-    cache[key] = {"ids": matches, "checked_at": now}
+    cache[key] = {"ids": matches, "checked_at": now, "parallelism": parallelism}
     if cache_path:
         try:
             with open(cache_path, "w") as fh:
@@ -123,9 +145,18 @@ def resolve_pending_metric(base_url, job_id, vid, timeout, cache_path):
 
 
 def fetch_vertex_metrics(base_url, job_id, vid, parallelism, timeout, pending_ids):
-    """Returns (time_metric_max, rate_metric_sum, pending_sum)."""
+    """Returns (time_metric_max, rate_metric_sum, pending_sum, pending_coverage).
+
+    pending_sum is None unless EVERY subtask reported a value: a sum over some
+    subtasks is not a smaller backlog, it is no measurement. pending_coverage
+    ("found/parallelism", e.g. "2/8") says how many did, so a missing value can
+    be told apart from a vertex that has no pendingRecords at all (None).
+    """
     subtasks = range(max(1, int(parallelism or 1)))
     names = [f"{i}.{m}" for m in TIME_METRICS + RATE_METRICS for i in subtasks]
+    # Only ids of subtasks that exist now: after a scale-down the cached list
+    # can still name subtasks 4..7.
+    pending_ids = [i for i in pending_ids or [] if subtask_of(i) in subtasks]
     if pending_ids:
         names += list(pending_ids)
 
@@ -150,11 +181,13 @@ def fetch_vertex_metrics(base_url, job_id, vid, parallelism, timeout, pending_id
         found = [values[f"{i}.{metric}"] for i in subtasks if values.get(f"{i}.{metric}") is not None]
         rate_sum[metric] = sum(found) if found else None
 
-    pending = None
+    pending, coverage = None, None
     if pending_ids:
-        found = [values[i] for i in pending_ids if values.get(i) is not None]
-        pending = sum(found) if found else None
-    return time_max, rate_sum, pending
+        found = {subtask_of(i): values[i] for i in pending_ids if values.get(i) is not None}
+        coverage = f"{len(found)}/{len(subtasks)}"
+        if len(found) == len(subtasks):
+            pending = sum(found.values())
+    return time_max, rate_sum, pending, coverage
 
 
 def main():
@@ -185,7 +218,7 @@ def main():
     if not job_ids:
         par_rows.append(f"{ts},NA,NA,NA,NA,NA")
         bp_rows.append(f"{ts},NA,NA,NA,NA,NA,NA")
-        tp_rows.append(f"{ts},NA,NA,NA,NA,NA,NA")
+        tp_rows.append(f"{ts},NA,NA,NA,NA,NA,NA,NA")
         cp_rows.append(f"{ts},NA,NA,NA,NA,NA,NA")
         write(args, par_rows, bp_rows, tp_rows, cp_rows)
         return 3
@@ -204,7 +237,7 @@ def poll_job(args, ts, job_id, cache_path, par_rows, bp_rows, tp_rows, cp_rows):
     if not vertices:
         par_rows.append(f"{ts},{job_id},NA,NA,NA,NA")
         bp_rows.append(f"{ts},{job_id},NA,NA,NA,NA,NA")
-        tp_rows.append(f"{ts},{job_id},NA,NA,NA,NA,NA")
+        tp_rows.append(f"{ts},{job_id},NA,NA,NA,NA,NA,NA")
 
     for v in vertices:
         vid = v.get("id", "NA")
@@ -212,8 +245,9 @@ def poll_job(args, ts, job_id, cache_path, par_rows, bp_rows, tp_rows, cp_rows):
         parallelism = v.get("parallelism")
         par_rows.append(f"{ts},{job_id},{vid},{vname},{na(parallelism)},{na(v.get('status'))}")
 
-        pending_ids = resolve_pending_metric(args.base_url, job_id, vid, args.timeout, cache_path)
-        time_max, rate_sum, pending = fetch_vertex_metrics(
+        pending_ids = resolve_pending_metric(args.base_url, job_id, vid, args.timeout, cache_path,
+                                             parallelism)
+        time_max, rate_sum, pending, coverage = fetch_vertex_metrics(
             args.base_url, job_id, vid, parallelism, args.timeout, pending_ids
         )
 
@@ -227,7 +261,7 @@ def poll_job(args, ts, job_id, cache_path, par_rows, bp_rows, tp_rows, cp_rows):
             f"{ts},{job_id},{vid},{vname},"
             f"{na(rate_sum.get('numRecordsInPerSecond'))},"
             f"{na(rate_sum.get('numRecordsOutPerSecond'))},"
-            f"{na(pending)}"
+            f"{na(pending)},{na(coverage)}"
         )
 
     cps = get_json(args.base_url, f"/jobs/{job_id}/checkpoints", args.timeout) or {}

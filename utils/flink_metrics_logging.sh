@@ -8,7 +8,9 @@
 #   backpressure_<ts>.csv  timestamp,job_id,vertex_id,vertex_name,busy_ms_per_sec,
 #                          backpressured_ms_per_sec,idle_ms_per_sec
 #   throughput_<ts>.csv    timestamp,job_id,vertex_id,vertex_name,records_in_per_sec,
-#                          records_out_per_sec
+#                          records_out_per_sec,pending_records,pending_subtasks
+#                          (pending_records is NA unless every source subtask
+#                          reported; pending_subtasks = "found/parallelism")
 #   checkpoints_<ts>.csv   timestamp,job_id,completed,failed,in_progress,
 #                          latest_duration_ms,latest_size_bytes
 #
@@ -62,7 +64,7 @@ start_flink_metrics_logging() {
 
     echo "timestamp,job_id,vertex_id,vertex_name,parallelism,status" > "$PARALLELISM_OUTPUT"
     echo "timestamp,job_id,vertex_id,vertex_name,busy_ms_per_sec,backpressured_ms_per_sec,idle_ms_per_sec" > "$BACKPRESSURE_OUTPUT"
-    echo "timestamp,job_id,vertex_id,vertex_name,records_in_per_sec,records_out_per_sec,pending_records" > "$THROUGHPUT_OUTPUT"
+    echo "timestamp,job_id,vertex_id,vertex_name,records_in_per_sec,records_out_per_sec,pending_records,pending_subtasks" > "$THROUGHPUT_OUTPUT"
     echo "timestamp,job_id,completed,failed,in_progress,latest_duration_ms,latest_size_bytes" > "$CHECKPOINTS_OUTPUT"
 
     echo "Starting Flink metrics logging -> parallelism/backpressure/throughput/checkpoints (${ts})"
